@@ -397,7 +397,7 @@ impl App {
             .borrow()
             .iter()
             .filter(|s| {
-                let title = finder::normal(&s.title);
+                let title = finder::normal(&format!("{} {}", s.author, s.title));
                 q.split_whitespace().all(|word| title.contains(word))
             })
             .take(50)
@@ -503,7 +503,6 @@ impl App {
         self.details.append(&label("Импорт плейлиста", "heading"));
         self.details.append(&label("ВК, SoundCloud, Spotify, Яндекс Музыка · Вставь публичную ссылку или список «Исполнитель — Трек». Поддерживаются JSON, CSV, TXT, M3U и сохранённые HTML-страницы. Для личных плейлистов войди на сайте ВК и открой свой экспорт. Не вставляй данные входа.","subtitle"));
         let name = gtk::Entry::builder()
-            .text("Из ВК")
             .placeholder_text("Название плейлиста")
             .max_length(110)
             .build();
@@ -529,15 +528,23 @@ impl App {
         let file = gtk::Button::with_label("Открыть файл");
         let add = gtk::Button::with_label("Сохранить в медиатеку");
         add.add_css_class("accent");
-        let vk = gtk::Button::with_label("Моя музыка ВК ↗");
-        vk.connect_clicked(glib::clone!(
-            #[weak]
-            status,
-            move |_| {
-                open_url(&Url::parse("https://vk.com/music").unwrap(), &status);
-            }
-        ));
-        actions.append(&vk);
+        let sources = row(6);
+        for (caption, address) in [
+            ("ВК ↗", "https://vk.com/music"),
+            ("Spotify ↗", "https://open.spotify.com/collection/playlists"),
+            (
+                "Яндекс Музыка ↗",
+                "https://music.yandex.ru/collection/playlists",
+            ),
+            ("SoundCloud ↗", "https://soundcloud.com/you/sets"),
+        ] {
+            let button = gtk::Button::with_label(caption);
+            let status = status.clone();
+            button.set_tooltip_text(Some("Открыть в браузере и скопировать ссылку на плейлист"));
+            button.connect_clicked(move |_| open_url(&Url::parse(address).unwrap(), &status));
+            sources.append(&button);
+        }
+        self.details.insert_child_after(&sources, Some(&picker));
         actions.append(&file);
         actions.append(&add);
         self.details.append(&actions);
@@ -626,9 +633,12 @@ impl App {
                     status.set_label("Удали данные входа. Для импорта достаточно списка названий.");
                     return;
                 }
-                if text.trim().starts_with("https://") && text.trim().lines().count() == 1 {
+                if text.trim().lines().count() == 1
+                    && (text.trim().starts_with("https://")
+                        || vk_import::playlist_url(text.trim()).is_some())
+                {
                     let source = text.trim().to_owned();
-                    let title = name.text().to_string();
+                    let title = name.text().trim().to_owned();
                     let session = app.session.clone();
                     let dir = app.list_dir();
                     let status = status.clone();
@@ -657,11 +667,11 @@ impl App {
                                     })
                                     .collect();
                                 Ok(List {
-                                    name: p.title,
+                                    name: if title.is_empty() { p.title } else { title },
                                     items,
                                 })
                             } else {
-                                vk_import::load(&source).map(|items| List { name: title, items })
+                                vk_import::load(&source, title)
                             }
                         })
                         .await;

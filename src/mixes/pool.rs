@@ -340,12 +340,21 @@ fn select(
                 })
             })
             .flatten();
-        let Some(i) = pos.or_else(|| candidates.iter().position(|(_, name, _, _)| eligible(name)))
+        // If a small source cannot satisfy the full cooldown, pick the least
+        // recently heard artist. Never discard the rest of a single-artist set.
+        let Some(i) =
+            pos.or_else(|| candidates.iter().position(|(_, name, _, _)| eligible(name)))
+                .or_else(|| {
+                    recent.iter().rev().find_map(|oldest| {
+                        candidates.iter().position(|(_, name, _, _)| name == oldest)
+                    })
+                })
         else {
             break;
         };
         let (mut t, name, _, _) = candidates.remove(i);
         clean(&mut t);
+        recent.retain(|a| a != &name);
         recent.push_front(name);
         recent.truncate(3);
         result.push(t);
@@ -1063,7 +1072,7 @@ impl App {
                 return;
             };
             let extra = select(candidates, &current, p, &db, &known, key == "Моя волна", 12);
-            if extra.len() < 10 {
+            if extra.is_empty() || (extra.len() < 10 && index + 1 < current.len()) {
                 return;
             }
             let next = db.pools.get_mut(&key).unwrap().append(&current, extra);
@@ -1083,6 +1092,26 @@ mod tests {
     use super::*;
     fn track(i: usize) -> Track {
         serde_json::from_value(serde_json::json!({"title":format!("Song {i}"),"urn":format!("soundcloud:tracks:{i}"),"permalink_url":format!("https://soundcloud.com/a/{i}?x=1"),"user":{"username":format!("Artist {}",i%7)},"duration":180000})).unwrap()
+    }
+    #[test]
+    fn sparse_mix_uses_all_unique_tracks_and_alternates_two_artists() {
+        let items: Vec<_> = (0..20).map(|i| track(i * 7 + i % 2)).collect();
+        let selected = select(
+            items,
+            &[],
+            &Pool::default(),
+            &Database::default(),
+            &HashSet::new(),
+            false,
+            20,
+        );
+        assert_eq!(selected.len(), 20);
+        for pair in selected.windows(2) {
+            assert_ne!(
+                artist(&pair[0].song().unwrap()),
+                artist(&pair[1].song().unwrap())
+            );
+        }
     }
     #[test]
     fn refill_preserves_order_version_and_cooldown() {

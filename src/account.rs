@@ -193,7 +193,7 @@ impl App {
             if cfg!(windows) {
                 "Windows Credential Manager или файл с защитой DPAPI."
             } else {
-                "Secret Service, в том числе совместимый KWallet. Без доступной связки вход действует до выхода из приложения."
+                "Secret Service или зашифрованный файл systemd-creds (0600). Если оба недоступны, вход действует до закрытия приложения."
             },
             "subtitle",
         );

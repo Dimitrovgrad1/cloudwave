@@ -293,10 +293,8 @@ impl App {
         }) {
             header.append(&self.download_set(
                 vec![],
-                Some((
-                    format!("/playlists/{urn}/tracks"),
-                    list.permalink_url.as_deref().and_then(public_link),
-                )),
+                Some(format!("/playlists/{urn}/tracks")),
+                list.permalink_url.as_deref().and_then(public_link),
             ));
             self.section_page(&body, format!("/playlists/{urn}/tracks"), None);
         } else if self.tracks(&body, &list.tracks, true, false) == 0 {

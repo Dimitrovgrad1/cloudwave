@@ -39,7 +39,7 @@ cargo test
 ## Вход и сеть 0.6.2-beta.1
 
 - browser.rs и account/login_browser.rs открывают внешний браузер. oauth.rs принимает только один запрос с верным state. Страница сообщает об успехе после /me. Не повторять POST обмена. При отказе /me сохранять возможность повтора профиля.
-- authlog.rs использует UUID попытки и только фиксированные подписи. Запрещено записывать тела OAuth, URL или значения токенов. vault.rs использует Secret Service либо Credential Manager с DPAPI. При сбое защищённого хранилища сеанс остаётся в памяти.
+- authlog.rs использует UUID попытки и только фиксированные подписи. Запрещено записывать тела OAuth, URL или значения токенов. vault.rs использует Secret Service либо Credential Manager с DPAPI. Linux без связки использует systemd-creds --user с правами 0600. Если шифрование недоступно, сеанс остаётся в памяти.
 - network.rs и network/ ограничивают встроенное подключение публичными адресами SoundCloud и CDN. Для API и HLS используй network::Dispatch::transmit с проверкой TLS. Не запускай прокси и PAC. Сервер обмена, localhost и обновления не входят в этот список.
 - Реальные аккаунты и выкладка auth/ требуют отдельного согласования. Проверяй mock-сервер через node auth/test.mjs. Проверка связности cargo test soundcloud_connection_probe -- --ignored выполняет только HEAD без авторизации.
 - network/transport.rs выбирает проверенное TLS-соединение до отправки HTTP. Проверка soundcloud_diagnostics_probe запрашивает /me без токена. В Linux переменная CLOUDWAVE_TEST_INTERFACE ограничивает сетевые пробы выбранным интерфейсом только в тестовой сборке.

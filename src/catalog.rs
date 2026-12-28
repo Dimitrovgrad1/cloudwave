@@ -208,7 +208,11 @@ impl App {
         title.set_hexpand(true);
         heading.append(&title);
         heading.append(&self.bookmark(url, false));
-        heading.append(&self.download(list.tracks.iter().filter_map(Track::song).collect()));
+        heading.append(&self.download_set(
+            list.tracks.iter().filter_map(Track::song).collect(),
+            None,
+            Some(url.clone()),
+        ));
         heading.append(&self.external(url));
         body.append(&heading);
         if self.tracks(body, &list.tracks, true, false) == 0 {

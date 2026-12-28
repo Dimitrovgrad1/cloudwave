@@ -157,12 +157,13 @@ fn cache(
 }
 impl App {
     pub fn download(self: &Rc<Self>, songs: Vec<Song>) -> gtk::Button {
-        self.download_set(songs, None)
+        self.download_set(songs, None, None)
     }
     pub fn download_set(
         self: &Rc<Self>,
         songs: Vec<Song>,
-        list: Option<(String, Option<Url>)>,
+        list: Option<String>,
+        link: Option<Url>,
     ) -> gtk::Button {
         let b = gtk::Button::with_label("↓ Офлайн");
         b.set_tooltip_text(Some("Скачать разрешённые треки · нужен FFmpeg"));
@@ -180,14 +181,14 @@ impl App {
                 .and_then(soundcloud::User::id);
             let mut songs = songs.clone();
             let list = list.clone();
+            let link = link.clone();
             b.set_sensitive(false);
             b.set_label("Загрузка…");
             let b = b.clone();
             glib::spawn_future_local(async move {
                 let result = gio::spawn_blocking(move || {
                     let _guard = WRITER.lock().ok()?;
-                    let link = list.as_ref().and_then(|(_, u)| u.clone());
-                    if let Some((path, _)) = list {
+                    if let Some(path) = list {
                         let mut next = None;
                         let mut seen = std::collections::HashSet::new();
                         loop {

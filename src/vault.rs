@@ -1,7 +1,6 @@
 //! Storage for a remembered OAuth session only. Never include these files in backups.
 use super::{KEYRING_ACCOUNT, KeyringEntry};
 use gtk::glib;
-#[cfg(target_os = "windows")]
 use gtk::{gio, prelude::*};
 use std::{
     fs,
@@ -80,12 +79,14 @@ impl KeyringEntry {
         // Never revive an old one if the newest one cannot be read.
         match file.try_exists() {
             Ok(true) => {
-                let entry = read_file(&file)?;
+                let (entry, _legacy) = read_session(&file)?;
                 #[cfg(target_os = "linux")]
-                {
+                if _legacy {
                     // Upgrade only CloudWave's own former fallback. Original
                     // alasca/volna directories and their keyring IDs are untouched.
                     let _ = entry.save();
+                } else {
+                    note("systemd-creds · файл 0600");
                 }
                 #[cfg(target_os = "windows")]
                 note("Windows DPAPI");
@@ -116,7 +117,7 @@ impl KeyringEntry {
             return Self::forget_saved();
         }
         let file = path();
-        let result = save_secure(&file, self, || self.save_to_keyring());
+        let result = save_secure(&file, || self.save_to_keyring(), || write_file(&file, self));
         if result.is_err() {
             note(MEMORY);
         }
@@ -140,15 +141,17 @@ impl KeyringEntry {
 
 fn save_secure(
     file: &Path,
-    _entry: &KeyringEntry,
     store: impl FnOnce() -> Result<(), &'static str>,
+    fallback: impl FnOnce() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     let guard = file.with_file_name(".session-discarded");
     if store().is_ok() && remove(file).is_ok() {
         return remove(&guard);
     }
-    #[cfg(target_os = "windows")]
-    if write_file(file, _entry).is_ok() {
+    if fallback().is_ok() {
+        #[cfg(target_os = "linux")]
+        note("systemd-creds · файл 0600");
+        #[cfg(target_os = "windows")]
         note("Windows DPAPI");
         return remove(&guard);
     }
@@ -159,7 +162,12 @@ fn save_secure(
     Err(STORAGE_ERROR)
 }
 
+#[cfg(test)]
 fn read_file(file: &Path) -> Option<KeyringEntry> {
+    read_session(file).map(|(entry, _)| entry)
+}
+
+fn read_session(file: &Path) -> Option<(KeyringEntry, bool)> {
     let meta = fs::symlink_metadata(file).ok()?;
     if !meta.is_file() || meta.len() > 1024 * 1024 {
         return None;
@@ -177,15 +185,25 @@ fn read_file(file: &Path) -> Option<KeyringEntry> {
         }
     }
     let bytes = fs::read(file).ok()?;
-    #[cfg(target_os = "windows")]
+    #[cfg(target_os = "linux")]
+    if bytes.trim_ascii_start().starts_with(b"{") {
+        return Some((serde_json::from_slice(&bytes).ok()?, true));
+    }
     let bytes = platform::protect(bytes, false)?;
-    serde_json::from_slice(&bytes).ok()
+    Some((serde_json::from_slice(&bytes).ok()?, false))
 }
 
-#[cfg(target_os = "windows")]
 fn write_file(file: &Path, entry: &KeyringEntry) -> Result<(), &'static str> {
     let parent = file.parent().ok_or(STORAGE_ERROR)?;
     fs::create_dir_all(parent).map_err(|_| STORAGE_ERROR)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(parent).map_err(|_| STORAGE_ERROR)?;
+        if !meta.is_dir() || meta.mode() & 0o022 != 0 || entry.token.is_none() {
+            return Err(STORAGE_ERROR);
+        }
+    }
     let bytes = serde_json::to_vec(entry).map_err(|_| STORAGE_ERROR)?;
     let bytes = platform::protect(bytes, true).ok_or(STORAGE_ERROR)?;
     gio::File::for_path(file)
@@ -231,6 +249,26 @@ mod platform {
         ]
         .into_iter()
         .find(|p| Path::new(p).is_file())?;
+        execute(binary, args, input)
+    }
+
+    pub(super) fn protect(data: Vec<u8>, encode: bool) -> Option<Vec<u8>> {
+        execute(
+            "/usr/bin/systemd-creds",
+            &[
+                if encode { "encrypt" } else { "decrypt" },
+                "--user",
+                "--no-ask-password",
+                "--name=cloudwave",
+                "-",
+                "-",
+            ],
+            Some(data),
+        )
+        .filter(|out| !out.is_empty())
+    }
+
+    fn execute(binary: &str, args: &[&str], input: Option<Vec<u8>>) -> Option<Vec<u8>> {
         let argv = std::iter::once(OsStr::new(binary))
             .chain(args.iter().map(OsStr::new))
             .collect::<Vec<_>>();
@@ -430,7 +468,7 @@ fn fallback_is_private_and_atomic() {
     std::os::unix::fs::symlink(&file, &link).unwrap();
     assert!(read_file(&link).is_none());
     let entry = read_file(&file).unwrap();
-    assert!(save_secure(&file, &entry, || Err(STORAGE_ERROR)).is_err());
+    assert!(save_secure(&file, || Err(STORAGE_ERROR), || Err(STORAGE_ERROR)).is_err());
     assert_eq!(
         entry.token.as_ref().unwrap().token.refresh_token.as_deref(),
         Some("fake-refresh")
@@ -438,7 +476,7 @@ fn fallback_is_private_and_atomic() {
     assert!(!file.exists());
     let marker = root.join(".session-discarded");
     assert_eq!(fs::metadata(&marker).unwrap().len(), 0);
-    save_secure(&file, &entry, || Ok(())).unwrap();
+    save_secure(&file, || Ok(()), || unreachable!()).unwrap();
     assert!(!file.exists() && !marker.exists());
     fs::remove_dir_all(root).unwrap();
 }
@@ -450,7 +488,7 @@ fn no_keyring_never_creates_a_plaintext_file() {
     let file = root.join("session.json");
     let entry: KeyringEntry = serde_json::from_str(r#"{"id":"test","secret":"fake"}"#).unwrap();
     for _ in 0..2 {
-        assert!(save_secure(&file, &entry, || Err(STORAGE_ERROR)).is_err());
+        assert!(save_secure(&file, || Err(STORAGE_ERROR), || write_file(&file, &entry)).is_err());
         assert!(!file.exists());
         let files = fs::read_dir(&root)
             .unwrap()
@@ -459,5 +497,27 @@ fn no_keyring_never_creates_a_plaintext_file() {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].metadata().unwrap().len(), 0);
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires systemd-creds --user"]
+fn encrypted_linux_session() {
+    use std::os::unix::fs::MetadataExt;
+    let root = std::env::temp_dir().join(glib::uuid_string_random().as_str());
+    let file = root.join("session.json");
+    let entry: KeyringEntry = serde_json::from_str(r#"{"id":"demo","secret":"","token":{"token":{"access_token":"fake-access","refresh_token":"fake-refresh","expires_in":3600},"expires_at":1234}}"#).unwrap();
+    for _ in 0..2 {
+        save_secure(&file, || Err(STORAGE_ERROR), || write_file(&file, &entry)).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+        assert!(!fs::read(&file).unwrap().windows(5).any(|s| s == b"fake-"));
+        assert_eq!(
+            read_file(&file).unwrap().token.unwrap().token.access_token,
+            "fake-access"
+        );
+    }
+    fs::write(&file, b"broken").unwrap();
+    assert!(read_file(&file).is_none());
     fs::remove_dir_all(root).unwrap();
 }

@@ -717,7 +717,8 @@ fn build_window(application: &gtk::Application, connect: bool) -> Rc<App> {
     let heading = label("Медиатека", "heading");
     heading.set_hexpand(true);
     actions.append(&heading);
-    let vk = glyph_button("document-import-symbolic", "Импорт из ВК или файла", "bare");
+    let vk = gtk::Button::with_label("Перенести плейлист");
+    vk.set_tooltip_text(Some("ВК, Spotify, Яндекс Музыка, SoundCloud или файл"));
     let local = glyph_button("folder-music-symbolic", "Добавить аудиофайлы", "bare");
     actions.append(&vk);
     actions.append(&local);
@@ -1086,7 +1087,7 @@ impl App {
         } else {
             vec![]
         };
-        if self.guest.get() && local.is_empty() {
+        if self.guest.get() && (mix.is_some() || query.contains("://")) {
             self.edit_settings();
             return;
         }
@@ -1106,12 +1107,19 @@ impl App {
                     false,
                 ));
             }
-            if self.guest.get() || !self.api_enabled.get() {
-                self.search_status
-                    .set_label(&format!("Найдено на устройстве · {}", songs.len()));
-                return;
-            }
+            self.search_status.set_label(&format!("Найдено на устройстве · {}", songs.len()));
             self.results.append(&label("SoundCloud", "section-title"));
+        }
+        if self.guest.get() || !self.api_enabled.get() {
+            if self.results.first_child().is_none() {
+                self.search_status.set_label("Поиск по сайту SoundCloud доступен без входа в CloudWave.");
+            }
+            self.results.append(&original::web_button(self, "Искать в веб-плеере CloudWave", search_url(query)));
+            let login = gtk::Button::with_label("Войти через SoundCloud");
+            login.set_halign(gtk::Align::Start);
+            login.connect_clicked(glib::clone!(#[weak(rename_to=app)] self, move |_| app.edit_settings()));
+            self.results.append(&login);
+            return;
         }
         if self.api_enabled.get()
             && let Some(url) = browse::artist_url(query)
@@ -1165,12 +1173,6 @@ impl App {
                 .set_label("Вставь HTTPS-ссылку на трек или плейлист SoundCloud.");
             return;
         }
-        if !self.api_enabled.get() {
-            self.search_status.set_label("Поиск в браузере");
-            open_url(&search_url(query), &self.search_status);
-            return;
-        }
-
         self.set_busy(true);
         self.search_status.set_label("Ищу в каталоге SoundCloud…");
         let app = self.clone();
@@ -1223,8 +1225,14 @@ impl App {
                     let fallback = gtk::Button::with_label("Искать в браузере");
                     fallback.set_halign(gtk::Align::Start);
                     let status = app.search_status.clone();
-                    fallback.connect_clicked(move |_| open_url(&search_url(&query), &status));
+                    let link = search_url(&query);
+                    fallback.connect_clicked(move |_| open_url(&link, &status));
                     app.results.append(&fallback);
+                    let known = finder::combine(&query, local, vec![]);
+                    if !known.is_empty() {
+                        app.results.append(&label("Из медиатеки", "section-title"));
+                        app.filtered(known);
+                    }
                 }
             }
         });
@@ -1533,6 +1541,10 @@ mod tests {
                 assert_eq!(app.stack.visible_child_name().as_deref(),Some("details"));
                 app.back();
                 app.guest.set(true);
+                app.query.set_text("unmatched guest query");
+                app.submit();
+                assert_eq!(app.stack.visible_child_name().as_deref(),Some("search"));
+                assert_eq!(app.results.first_child().and_downcast::<gtk::Button>().unwrap().label().as_deref(),Some("Искать в веб-плеере CloudWave"));
                 let mut local=t.song().unwrap();
                 local.url=Url::parse("file:///tmp/fixture.wav").unwrap();
                 app.local_songs.borrow_mut().push(local);

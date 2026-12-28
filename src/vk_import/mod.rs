@@ -15,8 +15,14 @@ fn selects_lists_from_user_export() {
     assert_eq!(parse(&data[1].1)[0].query, "Band Tune");
 }
 
-fn playlist_url(text: &str) -> Option<Url> {
-    let mut url = Url::parse(text.trim()).ok()?;
+pub(super) fn playlist_url(text: &str) -> Option<Url> {
+    let text = text.trim();
+    if text.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let mut url = Url::parse(text)
+        .or_else(|_| Url::parse(&format!("https://{text}")))
+        .ok()?;
     if url.scheme() != "https"
         || url.port().is_some()
         || !url.username().is_empty()
@@ -40,7 +46,18 @@ fn playlist_url(text: &str) -> Option<Url> {
                 return None;
             }
         }
-        "open.spotify.com" if path.starts_with("/playlist/") => {}
+        "open.spotify.com" => {
+            let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
+            let id = match parts.as_slice() {
+                ["playlist", id] => id,
+                [prefix, "playlist", id] if *prefix == "embed" || prefix.starts_with("intl-") => id,
+                _ => return None,
+            };
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return None;
+            }
+            url.set_path(&format!("/embed/playlist/{id}"));
+        }
         "music.yandex.ru" | "music.yandex.com" if path.contains("/playlists/") => {}
         _ => return None,
     }
@@ -106,6 +123,28 @@ pub(super) fn metadata(html: &str) -> Vec<Entry> {
             let Some((attrs, body)) = segment.split_once('>') else {
                 continue;
             };
+            if attrs.contains("__NEXT_DATA__") {
+                if let Some((data, _)) = body.split_once("</script>")
+                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(data)
+                    && let Some(rows) = v
+                        .pointer("/props/pageProps/state/data/entity/trackList")
+                        .and_then(|v| v.as_array())
+                {
+                    for track in rows {
+                        if let (Some(title), Some(artist)) =
+                            (track["title"].as_str(), track["subtitle"].as_str())
+                        {
+                            let mut entry = Entry::from_parts(artist, title);
+                            entry.seconds = track["duration"].as_u64().map(|ms| ms / 1000);
+                            items.push(entry);
+                        }
+                    }
+                    if !items.is_empty() {
+                        break;
+                    }
+                }
+                continue;
+            }
             if !attrs.contains("application/ld+json") {
                 continue;
             }
@@ -120,7 +159,7 @@ pub(super) fn metadata(html: &str) -> Vec<Entry> {
     items
 }
 
-pub(super) fn load(text: &str) -> Result<Vec<Entry>, String> {
+pub(super) fn load(text: &str, title: String) -> Result<List, String> {
     let url = playlist_url(text)
         .ok_or("Нужна HTTPS-ссылка на плейлист ВК, Spotify или Яндекс Музыки.")?;
     let client = reqwest::blocking::Client::builder()
@@ -128,6 +167,11 @@ pub(super) fn load(text: &str) -> Result<Vec<Entry>, String> {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "Не удалось открыть ссылку.")?;
+    let source = match url.host_str() {
+        Some("open.spotify.com") => "Spotify",
+        Some("music.yandex.ru" | "music.yandex.com") => "Яндекс Музыка",
+        _ => "ВК",
+    };
     let mut page = url;
     let mut redirects = 0;
     let resp = loop {
@@ -173,7 +217,12 @@ pub(super) fn load(text: &str) -> Result<Vec<Entry>, String> {
     if items.is_empty() {
         return Err(error.into());
     }
-    Ok(items)
+    let name = if title.is_empty() {
+        format!("Из {source}")
+    } else {
+        title
+    };
+    Ok(List { name, items })
 }
 
 #[test]
@@ -190,4 +239,24 @@ fn public_metadata_only() {
         r#"<script type="application/ld+json">{"track":[{"name":"Song","byArtist":{"name":"Artist"}}]}</script>"#,
     );
     assert_eq!(items[0].query, "Artist Song");
+}
+
+#[test]
+fn shared_playlist_links_and_embed_metadata() {
+    assert_eq!(
+        playlist_url("open.spotify.com/intl-ru/playlist/AB12?si=x")
+            .unwrap()
+            .as_str(),
+        "https://open.spotify.com/embed/playlist/AB12"
+    );
+    assert!(playlist_url("m.vk.ru/music/playlist/-12_345").is_some());
+    assert!(playlist_url("music.yandex.ru/playlists/abc").is_some());
+    assert!(playlist_url("http://vk.com/music/playlist/1_2").is_none());
+    assert!(playlist_url("https://open.spotify.com/playlist/a/b").is_none());
+    let rows = metadata(
+        r#"<script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{"data":{"entity":{"trackList":[{"title":"Test","subtitle":"Artist","duration":125000},{"title":"Another","subtitle":"Second"}]}}}}}}</script>"#,
+    );
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].seconds, Some(125));
+    assert_eq!(rows[1].query, "Second Another");
 }

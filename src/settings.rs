@@ -299,6 +299,18 @@ pub fn build(app: &Rc<App>, dialog: &gtk::Window, appearance: gtk::Box, category
     flag!(1, "Продолжать с последней позиции", resume);
     flag!(1, "Автоволна после очереди", radio);
     app.account_controls(&pages[2], dialog);
+    let d = dialog.downgrade();
+    let a = app.clone();
+    action(
+        &pages[3],
+        "Перенести плейлист · ВК, Spotify, Яндекс Музыка, SoundCloud",
+        move |_| {
+            if let Some(d) = d.upgrade() {
+                d.close();
+            }
+            a.import_vk();
+        },
+    );
     num!(3, "Офлайн-кэш · ГБ", cache, 1., 100., 1.);
     let d = dialog.downgrade();
     let a = app.clone();

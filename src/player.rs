@@ -401,9 +401,10 @@ impl Player {
             return;
         };
         let (mut songs, index) = self.queue().unwrap_or_else(|| (Rc::new(vec![now]), 0));
+        let previous = songs.clone();
         Rc::make_mut(&mut songs).push(song);
-        self.queue.replace(Some((songs, index)));
-        self.update_controls();
+        self.store.inherit(&previous, &songs);
+        self.replace_queue((songs, index));
     }
 
     pub fn generation_id(&self) -> u64 {
@@ -415,9 +416,23 @@ impl Player {
     pub fn queue(&self) -> Option<Queue> {
         self.queue.borrow().clone()
     }
-    pub fn replace_queue(&self, q: Queue) {
+    pub fn replace_queue(self: &Rc<Self>, q: Queue) {
         self.queue.replace(Some(q));
         self.update_controls();
+        if self.loaded.get() {
+            let stale = self
+                .appended
+                .borrow()
+                .as_ref()
+                .is_some_and(|(s, _, _)| !self.next_is(s));
+            if stale {
+                if let Some(engine) = self.audio() {
+                    let _ = engine.command("playlist-clear", &[]);
+                }
+                self.appended.take();
+            }
+            self.prepare();
+        }
     }
     fn update_controls(&self) {
         let q = self.queue();
@@ -803,10 +818,10 @@ impl Player {
             match event {
                 Ok(Event::FileLoaded) => {
                     self.loaded.set(true);
+                    self.prepare();
                     if let Some(f) = self.on_queue.borrow().as_ref() {
                         f()
                     }
-                    self.prepare();
                     let pos = self.start_at.take();
                     if pos > 0. {
                         let _ = engine.command("seek", &[&pos.to_string(), "absolute+exact"]);
@@ -912,11 +927,16 @@ impl Player {
         let generation = self.generation_id();
         let active = self.generation.clone();
         glib::spawn_future_local(async move {
+            let current = |p: &Player| {
+                p.generation_id() == generation
+                    && p.queue()
+                        .is_some_and(|(q, index)| index == i && Rc::ptr_eq(&v, &q))
+            };
             for song in v.iter().skip(i + 1).take(3).cloned() {
                 if cfg!(test) && song.url.scheme() != "file" {
                     continue;
                 }
-                let Some(p) = weak.upgrade().filter(|p| p.generation_id() == generation) else {
+                let Some(p) = weak.upgrade().filter(|p| current(p)) else {
                     return;
                 };
                 if p.warm.borrow().iter().any(|w| w.song.url == song.url) {
@@ -955,7 +975,7 @@ impl Player {
                 else {
                     continue;
                 };
-                if generation != p.generation_id() {
+                if !current(&p) {
                     return;
                 }
                 p.warm.borrow_mut().push(Warm {
@@ -1168,7 +1188,16 @@ fn stage3_queue() {
                 s.effect = 4;
                 s.eq[1] = 3;
             });
-            p.start_queue((v.clone(), 0));
+            p.start_queue((Rc::new(v[..2].to_vec()), 0));
+            for _ in 0..15 {
+                glib::timeout_future(Duration::from_millis(30)).await;
+                if p.loaded.get() {
+                    break;
+                }
+            }
+            assert!(p.loaded.get());
+            p.enqueue(v[2].clone());
+            p.enqueue(v[3].clone());
             for _ in 0..15 {
                 glib::timeout_future(Duration::from_millis(50)).await;
                 if p.warm.borrow().len() == 3 {
@@ -1176,6 +1205,9 @@ fn stage3_queue() {
                 }
             }
             assert_eq!(p.warm.borrow().len(), 3);
+            for s in &v[1..] {
+                assert!(p.warm.borrow().iter().any(|w| w.song.url == s.url));
+            }
             for _ in 0..25 {
                 glib::timeout_future(Duration::from_millis(70)).await;
                 if p.queue().unwrap().1 == 1 && p.is_playing() {
