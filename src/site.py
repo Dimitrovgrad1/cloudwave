@@ -135,7 +135,22 @@ dismiss.connect("clicked", clear)
 window.connect("destroy", Gtk.main_quit)
 window.show_all()
 notice.hide()
+def initial_page(uri):
+    try:
+        page = urlsplit(uri)
+        return (len(uri) <= 4096 and page.scheme == "https"
+                and page.netloc in ("soundcloud.com", "on.soundcloud.com")
+                and not page.fragment and not auth_paths.intersection(page.path.lower().split("/"))
+                and (not page.query or page.path == "/search/sounds" and page.query.startswith("q=")))
+    except ValueError:
+        return False
+
+
 if sys.argv[3] == "test":
+    assert initial_page("https://soundcloud.com/search/sounds?q=example")
+    assert initial_page("https://soundcloud.com/artist/track")
+    assert not initial_page("https://soundcloud.com.evil.example/user/track")
+    assert not initial_page("https://soundcloud.com/login?code=x")
     # Exercise the fallback's policy without navigating or opening any site.
     class Action:
         def __init__(self, value):
@@ -158,9 +173,7 @@ if sys.argv[3] == "test":
     clear()
     assert not consider(Action("file:///tmp/test"), True) and not pending
     GLib.timeout_add(450, window.destroy)
-elif sys.argv[3] in ("https://soundcloud.com/discover",
-                       "https://soundcloud.com/charts/top",
-                       "https://soundcloud.com/charts/new"):
+elif initial_page(sys.argv[3]):
     view.load_uri(sys.argv[3])
 else:
     sys.exit(1)

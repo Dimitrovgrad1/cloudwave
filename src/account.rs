@@ -211,6 +211,30 @@ impl App {
             remember.set_visible(!pending);
             protection.set_visible(!pending);
         }
+        if !signed {
+            let web = gtk::Button::with_label("Открыть сайт SoundCloud в приложении");
+            web.set_visible(pending);
+            web.connect_clicked(glib::clone!(
+                #[weak(rename_to=app)]
+                self,
+                #[weak]
+                dialog,
+                move |_| {
+                    dialog.close();
+                    original::visit(&app);
+                }
+            ));
+            message.connect_label_notify(glib::clone!(
+                #[weak]
+                web,
+                move |text| {
+                    web.set_visible(
+                        text.text().contains(network::REGION) || text.text().contains("HTTP 429"),
+                    );
+                }
+            ));
+            content.append(&web);
+        }
         authlog::panel(self, content);
         action.set_sensitive(self.api_enabled.get());
         let reset_button = forget.clone();

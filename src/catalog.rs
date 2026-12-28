@@ -174,6 +174,7 @@ impl App {
         let url = song.url.clone();
         let body = column(16);
         self.details.append(&body);
+        let link = public_link(url.as_str());
         self.request(
             &body,
             move |api| {
@@ -188,6 +189,18 @@ impl App {
                 CatalogItem::Playlist(list) => app.show_playlist(body, list, &url),
             },
         );
+        if let Some(link) = link
+            && let Some(pending) = body.last_child().and_downcast::<gtk::Label>()
+        {
+            let web = original::web_button(self, "Открыть в веб-плеере SoundCloud", link);
+            web.set_visible(false);
+            pending.connect_label_notify(glib::clone!(
+                #[weak]
+                web,
+                move |_| web.set_visible(true)
+            ));
+            body.append(&web);
+        }
     }
     fn show_playlist(self: &Rc<Self>, body: &gtk::Box, list: Playlist, url: &Url) {
         let heading = row(14);

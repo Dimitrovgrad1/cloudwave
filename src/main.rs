@@ -1215,7 +1215,12 @@ impl App {
                         .and_then(Result::err)
                         .unwrap_or_else(|| "Ошибка поиска.".into());
                     app.search_status.set_label(&error);
-                    let fallback = gtk::Button::with_label("Искать на сайте");
+                    app.results.append(&original::web_button(
+                        &app,
+                        "Искать в веб-плеере CloudWave",
+                        search_url(&query),
+                    ));
+                    let fallback = gtk::Button::with_label("Искать в браузере");
                     fallback.set_halign(gtk::Align::Start);
                     let status = app.search_status.clone();
                     fallback.connect_clicked(move |_| open_url(&search_url(&query), &status));

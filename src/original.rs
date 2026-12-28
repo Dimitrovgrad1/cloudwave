@@ -39,7 +39,26 @@ pub fn charts(app: &Rc<App>) -> gtk::Box {
     buttons
 }
 
-fn open_page(app: &Rc<App>, url: &'static str) {
+// Temporary web visits never change the selected startup mode.
+pub fn web_button(app: &Rc<App>, title: &str, url: Url) -> gtk::Button {
+    let button = gtk::Button::with_label(title);
+    button.set_halign(gtk::Align::Start);
+    button.set_tooltip_text(Some(
+        "Открыть официальный сайт в CloudWave. У сайта отдельный сеанс.",
+    ));
+    button.connect_clicked(glib::clone!(
+        #[weak]
+        app,
+        move |_| open_page(&app, url.as_str())
+    ));
+    button
+}
+
+pub fn visit(app: &Rc<App>) {
+    open_page(app, "https://soundcloud.com/");
+}
+
+fn open_page(app: &Rc<App>, url: &str) {
     if !allowed(url) {
         return;
     }
@@ -100,6 +119,7 @@ fn open_page(app: &Rc<App>, url: &'static str) {
     handle.set_child(Some(&bar));
     page.append(&handle);
     overlay.add_overlay(&page);
+    let remember_site = url == SITE;
     back.connect_clicked(glib::clone!(
         #[weak]
         overlay,
@@ -110,7 +130,7 @@ fn open_page(app: &Rc<App>, url: &'static str) {
         #[weak]
         window,
         move |_| {
-            if url == SITE {
+            if remember_site {
                 settings::save(settings::dir().join("original"), b"0");
             }
             overlay.remove_overlay(&page);
@@ -142,7 +162,7 @@ fn legacy_webkit(
     back: &gtk::Button,
     login: &gtk::Button,
     direct: bool,
-    url: &'static str,
+    url: &str,
 ) -> bool {
     use std::ffi::OsStr;
     let width = window.width().max(960).to_string();
@@ -209,7 +229,7 @@ fn embed(
     page: &gtk::Box,
     reload: &gtk::Button,
     direct: bool,
-    url: &'static str,
+    url: &str,
     sender: navigation::Sender,
 ) -> Result<(), &'static str> {
     use glib::translate::{ToGlibPtr, from_glib_none};
@@ -337,7 +357,7 @@ fn embed(
     page: &gtk::Box,
     reload: &gtk::Button,
     direct: bool,
-    url: &'static str,
+    url: &str,
     sender: navigation::Sender,
 ) -> Result<(), &'static str> {
     use raw_window_handle::{HandleError, HasWindowHandle, Win32WindowHandle, WindowHandle};
@@ -434,7 +454,13 @@ fn embedded_window() {
         let generation = app.player.generation_id();
         glib::MainContext::default().block_on(async {
             let charts = charts(&app);
-            for button in [None, charts.first_child(), charts.last_child()] {
+            let search = web_button(&app, "Поиск", search_url("a & b"));
+            for button in [
+                None,
+                charts.first_child(),
+                charts.last_child(),
+                Some(search.upcast()),
+            ] {
                 if let Some(b) = button {
                     b.downcast::<gtk::Button>().unwrap().emit_clicked();
                 } else {
