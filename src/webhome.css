@@ -1,0 +1,100 @@
+/* SoundCloud Discover. The frame supplies the shared content width. */
+.cloudwave.soundcloud .landing {
+  padding: 0 30px 28px;
+}
+.cloudwave.soundcloud.sc-dark .landing {background: #121212;}
+.cloudwave.soundcloud .sc-main {padding-right: 30px;}
+.cloudwave.soundcloud.small-window .landing {padding: 0 16px 18px;}
+.cloudwave.soundcloud.small-window .sc-main {padding-right: 0;}
+.cloudwave.soundcloud .sc-section {padding: 26px 0; border-bottom: 1px solid #e5e5e5;}
+.cloudwave.soundcloud .landing .section-title {font-size: 23px; font-weight: 700; letter-spacing: -0.5px;}
+.cloudwave.soundcloud .sc-discover button.mix,
+.cloudwave.soundcloud .sc-discover button.bare,
+.cloudwave.soundcloud .sc-discover button.sc-more {
+  background: transparent;
+  padding: 0;
+  border: none;
+  color: inherit;
+  box-shadow: none;
+  font-weight: 400;
+  min-height: 0;
+  min-width: 0;
+}
+.cloudwave.soundcloud .sc-discover .cover,
+.cloudwave.soundcloud .sc-discover button.mix:hover .cover {
+  transform: none;
+  filter: none;
+  box-shadow: none;
+  border-radius: 3px;
+}
+.cloudwave.soundcloud .sc-discover .mix-title {font-size: 14px; font-weight: 500; letter-spacing: 0;}
+.cloudwave.soundcloud .sc-discover .subtitle,
+.cloudwave.soundcloud .sc-discover button.sc-more {font-size: 13px; font-weight: 400; color: #666;}
+.cloudwave.soundcloud .sc-discover button.quick-play {
+  background: #f50;
+  color: white;
+  min-height: 52px;
+  min-width: 52px;
+  -gtk-icon-size: 24px;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+}
+.cloudwave.soundcloud .sc-discover button.quick-play:hover {background: #e54000;}
+.cloudwave.soundcloud .sc-mini button.quick-play {min-width: 30px; min-height: 30px; -gtk-icon-size: 16px;}
+.cloudwave.soundcloud .sc-mini:hover button.quick-play {opacity: 1;}
+.cloudwave.soundcloud .sc-discover button.sc-arrow {
+  background: #fff;
+  border: 1px solid #e5e5e5;
+  padding: 0;
+  min-width: 30px;
+  min-height: 30px;
+  -gtk-icon-size: 16px;
+  box-shadow: 0 1px 5px rgba(0,0,0,0.12);
+}
+.cloudwave.soundcloud .sc-discover button.sc-arrow:hover {color: #f50; border-color: #f50;}
+.cloudwave.soundcloud .sc-sidebar {padding: 30px 0 0 28px; border-left: 1px solid #e5e5e5;}
+.cloudwave.soundcloud .sc-side-heading {border-bottom: 1px solid #e5e5e5; padding-bottom: 8px; color: #666;}
+.cloudwave.soundcloud .sc-side-name {font-size: 14px; font-weight: 500;}
+.cloudwave.soundcloud .sc-sidebar .person .portrait {border-radius: 50%;}
+.cloudwave.soundcloud .sc-sidebar .track-title {font-size: 14px; font-weight: 500;}
+.cloudwave.soundcloud .sc-sidebar .subtitle {font-size: 13px;}
+.cloudwave.soundcloud .sc-sidebar button.accent {background: #f50; color: white; font-size: 14px;}
+.cloudwave.soundcloud .sc-sidebar button.accent:hover {background: #e54000;}
+.cloudwave.soundcloud .sc-links {border-top: 1px solid #e5e5e5; padding-top: 10px;}
+.cloudwave.soundcloud .sc-sidebar .sc-links button.bare {color: #666; font-size: 12px;}
+.cloudwave.soundcloud .sc-discover button.sc-more:hover,
+.cloudwave.soundcloud .sc-sidebar button.bare:hover,
+.cloudwave.soundcloud .sc-sidebar button.bare:hover .track-title {color: #f50;}
+
+.cloudwave.soundcloud.sc-dark .sc-section,
+.cloudwave.soundcloud.sc-dark .sc-sidebar,
+.cloudwave.soundcloud.sc-dark .sc-side-heading,
+.cloudwave.soundcloud.sc-dark .sc-links {border-color: #303030;}
+.cloudwave.soundcloud.sc-dark .sc-discover .subtitle,
+.cloudwave.soundcloud.sc-dark .sc-side-heading,
+.cloudwave.soundcloud.sc-dark .sc-discover button.sc-more,
+.cloudwave.soundcloud.sc-dark .sc-sidebar .sc-links button.bare {color: #999;}
+.cloudwave.soundcloud.sc-dark .sc-discover button.sc-arrow {background: #303030; border-color: #444;}
+.cloudwave.soundcloud .sc-discover .cover label.sc-genre {
+  padding: 10px;
+  color: #fff;
+  font-size: 19px;
+  font-weight: 800;
+  letter-spacing: -0.5px;
+}
+.cloudwave.soundcloud .sc-genre.sc-tint-0 {background: linear-gradient(160deg,rgba(233,99,29,0.2),rgba(176,45,2,0.94));}
+.cloudwave.soundcloud .sc-genre.sc-tint-1 {background: linear-gradient(160deg,rgba(128,140,246,0.2),rgba(62,23,160,0.94));}
+.cloudwave.soundcloud .sc-genre.sc-tint-2 {background: linear-gradient(160deg,rgba(235,114,153,0.2),rgba(152,19,80,0.94));}
+.cloudwave.soundcloud .sc-genre.sc-tint-3 {background: linear-gradient(160deg,rgba(42,185,158,0.2),rgba(14,101,74,0.94));}
+
+/* The generic palette button color used to obscure the active hero dot. */
+.cloudwave.palette .landing .winter button.dot {
+  background: radial-gradient(circle, #878787 3px, transparent 3.6px);
+}
+.cloudwave.palette .landing .winter button.dot.chosen,
+.cloudwave.palette .landing .winter button.dot:hover {
+  background: radial-gradient(circle, #fff 3px, transparent 3.6px);
+}
+.cloudwave.minimal .landing {padding-top: 16px;}

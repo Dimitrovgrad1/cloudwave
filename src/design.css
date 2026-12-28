@@ -1,0 +1,30 @@
+.cloudwave.palette, .cloudwave.palette .opaque-root {background:var(--cw-bg);color:var(--cw-fg);}
+.cloudwave.palette .page, .cloudwave.palette .landing, .cloudwave.palette .profile-panel, .cloudwave.palette .track-list, .cloudwave.palette .track {background:var(--cw-surface);color:var(--cw-fg);}
+.cloudwave.palette button, .cloudwave.palette entry {color:var(--cw-fg);background:var(--cw-surface);border-color:alpha(var(--cw-fg),0.17);}
+.cloudwave.palette button:hover, .cloudwave.palette .playing-row {background:alpha(var(--cw-accent),0.16);}
+.cloudwave.palette label {color:inherit;}
+.cloudwave.palette .subtitle {color:alpha(var(--cw-fg),0.78);}
+.cloudwave.palette button:checked, .cloudwave.palette button.accent, .cloudwave.palette button.play, .cloudwave.palette scale highlight, .cloudwave.palette .winter button.listen {background:var(--cw-accent);color:#111;}
+.cloudwave.soundcloud .toolbar, .cloudwave.minimal .toolbar {background:var(--cw-header);padding:3px 14px;color:#fff;}
+.cloudwave.soundcloud .toolbar button, .cloudwave.soundcloud .toolbar .tabs {background:transparent; color:white; border:0;border-radius:0;}
+.cloudwave.soundcloud .toolbar button.nav-button.current {background:#111;color:white;box-shadow:none;}
+.cloudwave.soundcloud .toolbar button label,.cloudwave.soundcloud .toolbar button.nav-button.current label {color:white;}
+.cloudwave.soundcloud .toolbar .brand {color:#ff5500;font-size:19px;}
+.cloudwave.soundcloud .cover, .cloudwave.soundcloud .winter, .cloudwave.soundcloud .profile-panel, .cloudwave.soundcloud button:not(.play) {border-radius:3px;}
+.cloudwave.soundcloud .player-bar, .cloudwave.minimal .player-bar {background:var(--cw-bg);color:var(--cw-fg);padding:5px 12px;margin:0;border-radius:0;border:0;border-top:1px solid alpha(var(--cw-fg),0.2);box-shadow:none;}
+.cloudwave.soundcloud .player-bar button:not(.play), .cloudwave.soundcloud .player-bar label {background:transparent;color:var(--cw-fg);}
+.cloudwave.soundcloud .player-bar scale trough {min-height:3px;}
+.cloudwave.soundcloud .player-bar button.play, .cloudwave.soundcloud button.play {color:white;background:#FF5500;border-radius:50%;animation:none;}
+.cloudwave.soundcloud .winter .hero {background:linear-gradient(110deg,#242529,#663320);padding:16px 28px;min-height:140px;color:white;}
+.cloudwave.soundcloud .winter .hero label {color:white;}
+.cloudwave.soundcloud .winter .hero .hero-heading {font-size:38px;}
+.cloudwave.minimal .track, .cloudwave.minimal button {border:none;border-radius:0;padding:4px;}
+.cloudwave .profile-banner {background:linear-gradient(125deg,#222637,#804a38);padding:30px;}
+.cloudwave .profile-banner label {color:white;}
+.cloudwave .feed-card {padding:16px;border-bottom:1px solid alpha(currentColor,0.18);}
+.cloudwave .profile-banner {background:linear-gradient(100deg,rgba(0,0,0,0.84),rgba(22,17,14,0.28));min-height:145px;}
+.cloudwave .track-top {background:transparent;padding:16px;}
+.cloudwave.palette:not(.soundcloud) .toolbar button.nav-button.current,
+.cloudwave.palette:not(.soundcloud) .toolbar button.nav-button.current:hover {background:var(--cw-accent);color:#101010;}
+.cloudwave.palette:not(.soundcloud) .toolbar button.nav-button.current label {color:#101010;}
+.cloudwave.soundcloud .track-top .song-heading, .cloudwave.soundcloud .track-top .artist {background:rgba(0,0,0,.85);color:white;padding:5px 8px;}

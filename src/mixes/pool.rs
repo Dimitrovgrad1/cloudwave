@@ -1,0 +1,1108 @@
+use super::*;
+use std::collections::HashMap;
+use std::rc::Weak;
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Database {
+    pools: HashMap<String, Pool>,
+    local: HashMap<String, LocalPool>,
+    pins: Vec<String>,
+    penalties: HashMap<String, u32>,
+    preferences: Vec<String>,
+    blends: Vec<(u64, String)>,
+}
+#[derive(Default, Serialize, Deserialize)]
+struct LocalPool {
+    updated_at: u64,
+    urls: Vec<String>,
+    played_ids: HashSet<String>,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Pool {
+    updated_at: u64,
+    tracks: Vec<Track>,
+    played_ids: HashSet<String>,
+    genre: Option<String>,
+    overlap: Option<usize>,
+}
+impl Pool {
+    // Keep the full playback order alive even as old entries leave the persisted window.
+    fn append(&mut self, queue: &[Song], extra: Vec<Track>) -> Vec<Song> {
+        let mut next = queue.to_vec();
+        next.extend(extra.iter().filter_map(Track::song));
+        self.tracks.extend(extra);
+        self.tracks.drain(..self.tracks.len().saturating_sub(50));
+        next
+    }
+}
+type QueueBinding = (Weak<Vec<Song>>, String, u64);
+#[derive(Default)]
+pub struct Store {
+    epoch: Cell<u64>,
+    path: RefCell<Option<PathBuf>>,
+    db: RefCell<Database>,
+    queues: RefCell<Vec<QueueBinding>>,
+    loading: RefCell<HashSet<String>>,
+}
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+fn id(s: &Song) -> String {
+    s.urn.clone().unwrap_or_else(|| s.url.to_string())
+}
+fn artist(s: &Song) -> String {
+    s.author.trim().to_lowercase()
+}
+fn personalized(input: &str) -> Option<String> {
+    let u = public_link(input)?;
+    if u.host_str() != Some("soundcloud.com") {
+        return None;
+    }
+    let suffix = u
+        .path()
+        .strip_prefix("/discover/sets/personalized-tracks::")?;
+    if suffix.is_empty()
+        || suffix.len() > 220
+        || !suffix
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b':'))
+    {
+        return None;
+    }
+    Some(format!(
+        "soundcloud:system-playlists:personalized-tracks::{suffix}"
+    ))
+}
+impl Mix {
+    pub fn cover_slot(&self, default: usize) -> usize {
+        match self.kind {
+            Kind::Genre(i) => i + 4,
+            Kind::System(..) | Kind::Blend(_) => self.key().bytes().fold(0usize, |acc, b| {
+                acc.wrapping_mul(31).wrapping_add(b as usize)
+            }),
+            Kind::Local(_) => match self.title.as_str() {
+                "Мой день" => 0,
+                "На повторе" => 1,
+                "Открытия" => 2,
+                _ => 3,
+            },
+            _ => default,
+        }
+    }
+    fn key(&self) -> String {
+        match &self.kind {
+            Kind::Station => format!("radio:{}", self.seeds[0]),
+            Kind::System(urn, _) => urn.clone(),
+            Kind::Blend(uid) => format!("blend:{uid}"),
+            _ => self.title.clone(),
+        }
+    }
+    fn valid(&self, p: &Pool, time: u64) -> bool {
+        let period = match self.kind {
+            Kind::Discover => 604800,
+            Kind::Search(_) | Kind::Daily | Kind::Fresh | Kind::Genre(_) | Kind::Replay => 86400,
+            _ => return true,
+        };
+        time.saturating_sub(p.updated_at) < period
+    }
+}
+impl Store {
+    pub fn open(&self, path: PathBuf) {
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+        self.queues.borrow_mut().clear();
+        self.loading.borrow_mut().clear();
+        self.path.replace(None);
+        self.db.replace(Database::default());
+        match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(db) => {
+                    self.db.replace(db);
+                }
+                Err(_) => return,
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return,
+        }
+        self.path.replace(Some(path));
+    }
+    fn save(&self) -> bool {
+        let Some(path) = self.path.borrow().clone() else {
+            return false;
+        };
+        let Ok(bytes) = serde_json::to_vec(&*self.db.borrow()) else {
+            return false;
+        };
+        std::fs::create_dir_all(path.parent().unwrap()).is_ok()
+            && gio::File::for_path(path)
+                .replace_contents(
+                    &bytes,
+                    None,
+                    false,
+                    gio::FileCreateFlags::PRIVATE,
+                    gio::Cancellable::NONE,
+                )
+                .is_ok()
+    }
+    pub(super) fn local(
+        &self,
+        title: &str,
+        items: Vec<Song>,
+        library: &[Song],
+        force: bool,
+    ) -> (Rc<Vec<Song>>, u64) {
+        if title == "Все записи" {
+            return (Rc::new(items), 0);
+        }
+        let key = format!("local:{title}");
+        let mut db = self.db.borrow_mut();
+        let p = db.local.entry(key.clone()).or_default();
+        let available: HashMap<_, _> = library.iter().map(|s| (s.url.as_str(), s)).collect();
+        let cached: Vec<_> = p
+            .urls
+            .iter()
+            .filter_map(|u| available.get(u.as_str()).map(|s| (*s).clone()))
+            .collect();
+        let rebuild = force || cached.is_empty() || now().saturating_sub(p.updated_at) >= 86400;
+        let ordered = if rebuild {
+            p.urls = items.iter().map(|s| s.url.to_string()).collect();
+            p.updated_at = now().max(p.updated_at + 1);
+            p.played_ids.clear();
+            items
+        } else {
+            cached
+        };
+        let version = p.updated_at;
+        drop(db);
+        if rebuild {
+            self.save();
+        }
+        let q = Rc::new(ordered);
+        self.bind(&q, key, version);
+        (q, version)
+    }
+    pub(super) fn extend(&self, mixes: &mut Vec<Mix>) {
+        let db = self.db.borrow();
+        for urn in &db.pins {
+            mixes.push(system(urn, "SoundCloud", vec![]));
+        }
+        for (uid, name) in &db.blends {
+            mixes.push(Mix {
+                title: format!("Совместная волна · {name}"),
+                subtitle: "Blend".into(),
+                kind: Kind::Blend(*uid),
+                known: HashSet::new(),
+                seeds: vec![],
+                day: 0,
+            });
+        }
+        for m in mixes {
+            if let Some(p) = db.pools.get(&m.key()) {
+                if let Some(g) = &p.genre {
+                    m.subtitle = g.clone()
+                }
+                if let Some(n) = p.overlap {
+                    m.subtitle = format!("{n}% совпадения")
+                }
+            }
+        }
+    }
+    fn bind(&self, q: &Rc<Vec<Song>>, key: String, version: u64) {
+        let mut queues = self.queues.borrow_mut();
+        queues.retain(|(w, _, _)| w.strong_count() > 0);
+        queues.push((Rc::downgrade(q), key, version));
+    }
+    fn source(&self, q: &Rc<Vec<Song>>) -> Option<(String, u64)> {
+        self.queues
+            .borrow()
+            .iter()
+            .find(|(w, _, _)| w.ptr_eq(&Rc::downgrade(q)))
+            .map(|(_, k, v)| (k.clone(), *v))
+    }
+    pub fn linked(&self, old: &Rc<Vec<Song>>, current: &Rc<Vec<Song>>) -> bool {
+        self.source(old)
+            .is_some_and(|source| Some(source) == self.source(current))
+    }
+    pub fn inherit(&self, old: &Rc<Vec<Song>>, new: &Rc<Vec<Song>>) {
+        if let Some((key, v)) = self.source(old) {
+            self.bind(new, key, v)
+        }
+    }
+}
+fn system(urn: &str, title: &str, fallback: Vec<Track>) -> Mix {
+    Mix {
+        title: title.into(),
+        subtitle: urn.rsplit("::").next().unwrap_or_default().into(),
+        kind: Kind::System(urn.into(), fallback),
+        seeds: vec![],
+        known: HashSet::new(),
+        day: 0,
+    }
+}
+fn clean(t: &mut Track) {
+    let strip = |s: &mut Option<String>| {
+        if let Some(v) = s {
+            v.truncate(v.find(['?', '#']).unwrap_or(v.len()))
+        }
+    };
+    strip(&mut t.artwork_url);
+    strip(&mut t.waveform_url);
+    if let Some(u) = &mut t.user {
+        strip(&mut u.avatar_url);
+        strip(&mut u.permalink_url)
+    }
+    if let Some(url) = public_link(&t.permalink_url) {
+        t.permalink_url = url.into()
+    }
+    t.description = None;
+}
+fn select(
+    mut candidates: Vec<Track>,
+    queue: &[Song],
+    pool: &Pool,
+    db: &Database,
+    known: &HashSet<Url>,
+    wave: bool,
+    limit: usize,
+) -> Vec<Track> {
+    let mut seen: HashSet<_> = queue
+        .iter()
+        .map(id)
+        .chain(pool.played_ids.iter().cloned())
+        .collect();
+    let mut urls: HashSet<_> = queue.iter().map(|s| s.url.clone()).collect();
+    let mut recent: VecDeque<_> = queue.iter().rev().take(3).map(artist).collect();
+    let has = |k: &str| wave && db.preferences.iter().any(|s| s == k);
+    candidates.retain(|t| {
+        let Some(s) = t.song() else { return false };
+        let ru = t
+            .title
+            .chars()
+            .any(|c| ('А'..='я').contains(&c) || matches!(c, 'Ё' | 'ё'));
+        !(has("RU") && !ru
+            || has("EN") && (ru || !t.title.chars().any(|c| c.is_ascii_alphabetic()))
+            || has("До 5 мин") && t.duration.is_none_or(|n| n > 300000)
+            || has("Без мата")
+                && (t.explicit == Some(true) || t.title.to_lowercase().contains("explicit"))
+            || has("Новое") && known.contains(&s.url))
+            && seen.insert(id(&s))
+            && urls.insert(s.url)
+    });
+    candidates.sort_by_cached_key(|t| {
+        let s = t.song().unwrap();
+        let tags = format!(
+            "{} {} {}",
+            t.genre.as_deref().unwrap_or_default(),
+            t.tag_list.as_deref().unwrap_or_default(),
+            t.title
+        )
+        .to_lowercase();
+        let mood = [
+            ("Бодрое", ["dance", "house", "techno", "rock"]),
+            ("Спокойное", ["chill", "slow", "acoustic", "soul"]),
+            ("Для фона", ["ambient", "lofi", "instrumental", "piano"]),
+        ]
+        .iter()
+        .any(|(m, words)| has(m) && words.iter().any(|w| tags.contains(w)));
+        (
+            db.penalties.get(&artist(&s)).copied().unwrap_or_default(),
+            !mood,
+            pool.genre
+                .as_ref()
+                .is_some_and(|g| t.genre.as_ref() != Some(g)),
+        )
+    });
+    let mut result = vec![];
+    while result.len() < limit {
+        let eligible = |t: &Track| {
+            let a = artist(&t.song().unwrap());
+            a.is_empty() || !recent.contains(&a)
+        };
+        let pos = if has("Любимое+новое") {
+            candidates.iter().position(|t| {
+                eligible(t)
+                    && known.contains(&t.song().unwrap().url) == result.len().is_multiple_of(3)
+            })
+        } else {
+            None
+        };
+        let Some(i) = pos.or_else(|| candidates.iter().position(eligible)) else {
+            break;
+        };
+        let mut t = candidates.remove(i);
+        clean(&mut t);
+        recent.push_front(artist(&t.song().unwrap()));
+        recent.truncate(3);
+        result.push(t);
+    }
+    result
+}
+fn prepare(m: &Mix, session: Arc<Mutex<Option<Session>>>) -> Result<(Pool, Vec<Track>), String> {
+    let mut p = Pool {
+        updated_at: now(),
+        ..Default::default()
+    };
+    let mut tracks = if let Kind::Blend(uid) = m.kind {
+        let mut guard = session.lock().map_err(|_| "Ошибка сеанса")?;
+        let api = guard.as_mut().ok_or("Нужен вход")?;
+        if api.profile().and_then(|u| u.id()) == Some(uid) {
+            return Err("Выбери другой профиль".into());
+        }
+        let a = api.page(account::LIKES, None)?.tracks;
+        let b = api
+            .page(&format!("/users/soundcloud:users:{uid}/likes/tracks"), None)?
+            .tracks;
+        let artists = |ts: &[Track]| {
+            ts.iter()
+                .filter_map(Track::song)
+                .map(|s| artist(&s))
+                .filter(|n| !n.is_empty())
+                .collect::<HashSet<_>>()
+        };
+        let (x, y) = (artists(&a), artists(&b));
+        if x.is_empty() || y.is_empty() {
+            return Err("Нужны открытые лайки обоих пользователей".into());
+        }
+        p.overlap = Some(100 * x.intersection(&y).count() / x.union(&y).count());
+        combine(vec![a, b], &HashSet::new(), 0)
+    } else {
+        m.load(session.clone())?
+    };
+    if let Kind::Genre(i) = m.kind {
+        let mut counts = HashMap::new();
+        for t in &tracks {
+            if let Some(g) = &t.genre
+                && !g.is_empty()
+            {
+                *counts.entry(g.clone()).or_insert(0usize) += 1
+            }
+        }
+        let mut groups: Vec<_> = counts.into_iter().collect();
+        groups.sort_by_key(|(g, n)| (std::cmp::Reverse(*n), g.clone()));
+        p.genre = groups.get(i).map(|(g, _)| g.clone());
+    }
+    if matches!(m.kind, Kind::Fresh) {
+        tracks.sort_by(|a, b| b.created_at.cmp(&a.created_at))
+    }
+    if tracks.len() < 30 && !matches!(m.kind, Kind::Replay | Kind::Blend(_)) {
+        let seeds: Vec<_> = tracks
+            .iter()
+            .rev()
+            .filter_map(|t| t.urn.clone())
+            .take(3)
+            .collect();
+        for urn in seeds {
+            if let Ok(mut guard) = session.lock()
+                && let Some(api) = guard.as_mut()
+                && let Ok(list) = api.station(&urn)
+            {
+                tracks.extend(list.tracks)
+            }
+            if tracks.len() >= 80 {
+                break;
+            }
+        }
+    }
+    Ok((p, tracks))
+}
+impl App {
+    pub fn pin_mix(self: &Rc<Self>, input: &str) -> bool {
+        let Some(urn) = personalized(input) else {
+            return false;
+        };
+        if !self.signed_in() {
+            self.edit_settings();
+            return true;
+        }
+        let mut d = self.store.db.borrow_mut();
+        if !d.pins.contains(&urn) {
+            d.pins.push(urn.clone())
+        }
+        drop(d);
+        self.store.save();
+        self.schedule_home();
+        self.play_mix(system(&urn, "SoundCloud", vec![]), false);
+        true
+    }
+    pub fn mix_inputs(self: &Rc<Self>, main: &gtk::Box) {
+        if !self.signed_in() {
+            return;
+        }
+        let line = row(6);
+        let input = gtk::Entry::new();
+        input.set_hexpand(true);
+        input.set_placeholder_text(Some("Ссылка на подборку или профиль SoundCloud"));
+        line.append(&input);
+        let add = gtk::Button::with_label("+ Мой микс");
+        let blend = gtk::Button::with_label("Совместная волна");
+        line.append(&add);
+        line.append(&blend);
+        main.append(&line);
+        let status = column(2);
+        main.append(&status);
+        add.connect_clicked(glib::clone!(
+            #[weak(rename_to=app)]
+            self,
+            #[weak]
+            input,
+            #[weak]
+            status,
+            move |_| {
+                clear(&status);
+                if !app.pin_mix(input.text().trim()) {
+                    status.append(&label(
+                        "Нужна ссылка discover/sets/personalized-tracks::…",
+                        "subtitle",
+                    ))
+                }
+            }
+        ));
+        blend.connect_clicked(glib::clone!(
+            #[weak(rename_to=app)]
+            self,
+            #[weak]
+            input,
+            #[weak]
+            status,
+            move |_| {
+                clear(&status);
+                let Some(url) = browse::artist_url(input.text().trim()) else {
+                    status.append(&label("Вставь ссылку на профиль друга", "subtitle"));
+                    return;
+                };
+                app.request(
+                    &status,
+                    move |api| api.user_link(&url),
+                    |app, status, u| {
+                        if let Some(uid) = u.id() {
+                            if app.account.borrow().user.as_ref().and_then(|u| u.id()) == Some(uid)
+                            {
+                                status.append(&label("Выбери другой профиль", "subtitle"));
+                                return;
+                            }
+                            let mut d = app.store.db.borrow_mut();
+                            d.blends.retain(|(k, _)| *k != uid);
+                            d.blends.push((uid, u.username));
+                            drop(d);
+                            app.store.save();
+                            app.schedule_home();
+                            if let Some(m) = app.personal_mixes().pop() {
+                                app.play_mix(m, false)
+                            }
+                        }
+                    },
+                )
+            }
+        ));
+    }
+    fn station_mix(s: &Song) -> Mix {
+        Mix {
+            kind: Kind::Station,
+            title: format!("Радио · {}", s.title),
+            subtitle: s.author.clone(),
+            seeds: vec![s.url.clone()],
+            known: HashSet::new(),
+            day: 0,
+        }
+    }
+    pub fn radio(self: &Rc<Self>, s: &Song) {
+        self.play_mix(Self::station_mix(s), true)
+    }
+    pub fn station_preview(self: &Rc<Self>, pane: &gtk::Box, head: &gtk::Box, s: Song) {
+        let key = Self::station_mix(&s).key();
+        let launch = round_button("media-playback-start-symbolic", "Радио по треку");
+        head.append(&launch);
+        launch.connect_clicked(glib::clone!(
+            #[weak(rename_to=app)]
+            self,
+            #[strong]
+            s,
+            move |_| app.radio(&s)
+        ));
+        let Some(urn) = s.urn.clone() else { return };
+        let cached = self.store.db.borrow().pools.get(&key).cloned();
+        if let Some(p) = cached {
+            self.pool_rows(pane, &key, &p, false);
+            return;
+        }
+        let epoch = self.store.epoch.get();
+        self.request(
+            pane,
+            move |api| api.station(&urn),
+            move |app, pane, list| {
+                if epoch != app.store.epoch.get() {
+                    return;
+                }
+                let mut p = Pool {
+                    updated_at: now(),
+                    ..Default::default()
+                };
+                p.tracks = select(
+                    list.tracks,
+                    &[s],
+                    &p,
+                    &app.store.db.borrow(),
+                    &HashSet::new(),
+                    false,
+                    40,
+                );
+                if p.tracks.is_empty() {
+                    pane.append(&label("Нет доступных треков.", "subtitle"));
+                    return;
+                }
+                let p = app
+                    .store
+                    .db
+                    .borrow_mut()
+                    .pools
+                    .entry(key.clone())
+                    .or_insert(p)
+                    .clone();
+                app.store.save();
+                app.pool_rows(pane, &key, &p, false)
+            },
+        );
+    }
+    pub fn play_system(self: &Rc<Self>, list: &soundcloud::cloud::Collection, play: bool) {
+        if let Some(urn) = &list.urn {
+            self.play_mix(system(urn, &list.title, list.tracks.clone()), play)
+        }
+    }
+    pub(super) fn open_mix(self: &Rc<Self>, m: Mix, play: bool, force: bool) {
+        if self.guest.get() || !self.api_enabled.get() {
+            if let Kind::Search(term) = &m.kind {
+                self.query.set_text(term);
+                self.search(Some("Микс"), play)
+            } else {
+                self.edit_settings()
+            }
+            return;
+        }
+        if self.busy.get() {
+            return;
+        }
+        self.stack.set_visible_child_name("search");
+        self.scroll_top();
+        self.reset_results();
+        self.query.set_text("");
+        let key = m.key();
+        let cached = self.store.db.borrow().pools.get(&key).cloned();
+        if !force
+            && let Some(p) = &cached
+            && (m.valid(p, now())
+                || self
+                    .player
+                    .queue()
+                    .and_then(|(q, _)| self.store.source(&q))
+                    .is_some_and(|(k, _)| k == key))
+        {
+            self.render_mix(m, p, play);
+            return;
+        }
+        self.set_busy(true);
+        self.search_status.set_label("Собираю микс…");
+        let epoch = self.store.epoch.get();
+        let generation = self.player.generation_id();
+        let session = self.session.clone();
+        let app = self.clone();
+        let mut request = m.clone();
+        if force {
+            request.day += glib::random_int_range(1, 12) as usize
+        }
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || prepare(&request, session)).await;
+            app.set_busy(false);
+            if epoch != app.store.epoch.get() {
+                return;
+            }
+            let result = result
+                .unwrap_or_else(|_| Err("Ошибка загрузки".into()))
+                .and_then(|(mut p, tracks)| {
+                    let mut tracks = tracks;
+                    if force && tracks.len() > 1 {
+                        let offset = glib::random_int_range(1, tracks.len() as i32) as usize;
+                        tracks.rotate_left(offset)
+                    }
+                    p.tracks = select(
+                        tracks,
+                        &[],
+                        &p,
+                        &app.store.db.borrow(),
+                        &m.known,
+                        key == "Моя волна",
+                        40,
+                    );
+                    if p.tracks.is_empty() {
+                        return Err("Нет подходящих треков".into());
+                    }
+                    if let Some(old) = &cached {
+                        p.updated_at = p.updated_at.max(old.updated_at + 1)
+                    }
+                    app.store.db.borrow_mut().pools.insert(key, p.clone());
+                    app.store.save();
+                    app.schedule_home();
+                    Ok(p)
+                });
+            match result {
+                Ok(p) => app.render_mix(
+                    m,
+                    &p,
+                    play && generation == app.player.generation_id()
+                        && app.window.upgrade().is_some(),
+                ),
+                Err(e) => {
+                    if let Some(p) = cached {
+                        app.render_mix(m, &p, false)
+                    }
+                    app.search_status.set_label(&e)
+                }
+            }
+        });
+    }
+    fn render_mix(self: &Rc<Self>, m: Mix, p: &Pool, play: bool) {
+        let key = m.key();
+        let songs = Rc::new(p.tracks.iter().filter_map(Track::song).collect::<Vec<_>>());
+
+        let subtitle = p
+            .overlap
+            .map(|n| format!("{n}% совпадения исполнителей"))
+            .or(p.genre.clone())
+            .unwrap_or_default();
+        self.search_status
+            .set_label(&format!("{}  ·  {}   {}", m.title, songs.len(), subtitle));
+        let actions = row(6);
+        self.results.append(&actions);
+        let refresh = gtk::Button::with_label("Обновить микс");
+        actions.append(&refresh);
+        let save = gtk::Button::with_label("Сохранить как плейлист");
+        actions.append(&save);
+        let msg = column(2);
+        self.results.append(&msg);
+        let urns: Vec<_> = songs.iter().filter_map(|s| s.urn.clone()).collect();
+        if self.store.path.borrow().is_none() && !cfg!(test) {
+            msg.append(&label(
+                "Не удалось открыть хранилище миксов. Изменения останутся в памяти.",
+                "subtitle",
+            ))
+        }
+        let title = m.title.clone();
+        save.connect_clicked(glib::clone!(
+            #[weak(rename_to=app)]
+            self,
+            #[weak]
+            msg,
+            #[strong]
+            songs,
+            move |button| {
+                if !app.signed_in() {
+                    app.local_playlist(title.clone(), &songs);
+                    return;
+                }
+                let title = title.clone();
+                let ids = urns.clone();
+                if ids.len() != songs.len() {
+                    msg.append(&label(
+                        "У части треков нет идентификатора SoundCloud",
+                        "subtitle",
+                    ));
+                    return;
+                }
+                button.set_sensitive(false);
+                app.request(
+                    &msg,
+                    move |api| api.create_private_playlist(&title, ids),
+                    |app, msg, _| {
+                        msg.append(&label("Приватный плейлист сохранён", "subtitle"));
+                        app.refresh_cloud()
+                    },
+                )
+            }
+        ));
+        refresh.connect_clicked(glib::clone!(
+            #[weak(rename_to=app)]
+            self,
+            move |_| app.open_mix(m.clone(), false, true)
+        ));
+        if key == "Моя волна" {
+            let chips = gtk::FlowBox::new();
+            chips.set_selection_mode(gtk::SelectionMode::None);
+            for group in [
+                &["По вкусу", "Новое", "Любимое+новое"][..],
+                &["Бодрое", "Спокойное", "Для фона"],
+                &["Без мата"],
+                &["До 5 мин"],
+                &["RU", "EN", "Всё"],
+            ] {
+                let mut first = None;
+                for &name in group {
+                    let b = gtk::ToggleButton::with_label(name);
+                    if let Some(peer) = &first {
+                        b.set_group(Some(peer))
+                    } else if group.len() > 1 {
+                        first = Some(b.clone())
+                    }
+                    b.set_active(self.store.db.borrow().preferences.iter().any(|s| s == name));
+                    b.connect_toggled(glib::clone!(
+                        #[weak(rename_to=app)]
+                        self,
+                        move |b| {
+                            let mut db = app.store.db.borrow_mut();
+                            if b.is_active() {
+                                db.preferences.retain(|s| !group.contains(&s.as_str()));
+                                db.preferences.push(name.into())
+                            } else {
+                                db.preferences.retain(|s| s != name)
+                            }
+                            drop(db);
+                            app.store.save();
+                        }
+                    ));
+                    chips.insert(&b, -1);
+                }
+            }
+            self.results.append(&chips);
+            self.results.append(&label("Настройки применятся при догрузке или обновлении. Язык и явный контент определяются по метаданным.","subtitle"));
+        }
+        self.pool_rows(&self.results, &key, p, play);
+    }
+    fn pool_rows(self: &Rc<Self>, body: &gtk::Box, key: &str, p: &Pool, play: bool) {
+        let tracks: Vec<_> = p
+            .tracks
+            .iter()
+            .filter(|t| t.song().is_some())
+            .cloned()
+            .collect();
+        let songs = Rc::new(tracks.iter().filter_map(Track::song).collect::<Vec<_>>());
+        self.store.bind(&songs, key.into(), p.updated_at);
+        let order = songs.clone();
+        self.rows(body, songs.len(), 0, move |app, i| {
+            app.track_row(
+                order[i].clone(),
+                tracks[i].duration,
+                Some((order.clone(), i)),
+                Some(&tracks[i]),
+                false,
+            )
+        });
+        if play && !songs.is_empty() {
+            self.player.start_queue((songs, 0))
+        }
+    }
+    pub fn less(&self, s: &Song) {
+        let a = artist(s);
+        if a.is_empty() {
+            return;
+        }
+        *self.store.db.borrow_mut().penalties.entry(a).or_default() += 1;
+        self.store.save();
+    }
+    pub fn mix_step(self: &Rc<Self>) {
+        let Some((q, i)) = self.player.queue() else {
+            return;
+        };
+        let Some((key, version)) = self.store.source(&q) else {
+            return;
+        };
+        let Some(song) = q.get(i) else { return };
+        if key.starts_with("local:") {
+            let mut db = self.store.db.borrow_mut();
+            let Some(p) = db.local.get_mut(&key).filter(|p| p.updated_at == version) else {
+                return;
+            };
+            let mut changed = p.played_ids.insert(id(song));
+            if q.len().saturating_sub(i + 1) <= 5 && key == "local:Мой день" {
+                let mut next = (*q).clone();
+                let mut seen: HashSet<_> = q
+                    .iter()
+                    .map(id)
+                    .chain(p.played_ids.iter().cloned())
+                    .collect();
+                for s in self.local_songs.borrow().iter() {
+                    if next.len() >= q.len() + 12 {
+                        break;
+                    }
+                    if !s.author.is_empty()
+                        && next.iter().rev().take(3).any(|a| artist(a) == artist(s))
+                    {
+                        continue;
+                    }
+                    if seen.insert(id(s)) {
+                        next.push(s.clone())
+                    }
+                }
+                if next.len() > q.len() {
+                    p.urls = next
+                        .iter()
+                        .skip(next.len().saturating_sub(50))
+                        .map(|s| s.url.to_string())
+                        .collect();
+                    let next = Rc::new(next);
+                    self.store.bind(&next, key, version);
+                    self.player.replace_queue((next, i));
+                    self.refresh_queue_view();
+                    changed = true;
+                }
+            }
+            drop(db);
+            if changed {
+                self.store.save();
+            }
+            return;
+        }
+        {
+            let mut db = self.store.db.borrow_mut();
+            let Some(p) = db.pools.get_mut(&key).filter(|p| p.updated_at == version) else {
+                return;
+            };
+            let changed = p.played_ids.insert(id(song));
+            drop(db);
+            if changed {
+                self.store.save();
+            }
+        }
+        if q.len().saturating_sub(i + 1) > 5 || !self.store.loading.borrow_mut().insert(key.clone())
+        {
+            return;
+        }
+        let seeds: Vec<_> = q
+            .iter()
+            .rev()
+            .filter_map(|s| s.urn.clone())
+            .take(3)
+            .collect();
+        let session = self.session.clone();
+        let app = self.clone();
+        let epoch = self.store.epoch.get();
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || {
+                let mut lists = vec![];
+                for urn in seeds {
+                    if let Ok(mut guard) = session.lock()
+                        && let Some(api) = guard.as_mut()
+                        && let Ok(p) = api.station(&urn)
+                    {
+                        lists.push(p.tracks)
+                    }
+                }
+                combine(lists, &HashSet::new(), 0)
+            })
+            .await;
+            if epoch != app.store.epoch.get() {
+                return;
+            }
+            app.store.loading.borrow_mut().remove(&key);
+            let Ok(candidates) = result else { return };
+            let Some((current, index)) = app.player.queue() else {
+                return;
+            };
+            if app.store.source(&current) != Some((key.clone(), version))
+                || current.len().saturating_sub(index + 1) > 5
+            {
+                return;
+            }
+            let mut known: HashSet<_> = app
+                .history
+                .borrow()
+                .entries
+                .iter()
+                .filter_map(|e| public_link(&e.url))
+                .collect();
+            known.extend(
+                app.library
+                    .borrow()
+                    .links
+                    .iter()
+                    .flatten()
+                    .filter_map(|s| public_link(s)),
+            );
+            if let Some(likes) = app.account.borrow().pages.get(account::LIKES) {
+                known.extend(likes.tracks.iter().filter_map(Track::song).map(|s| s.url))
+            }
+            let mut candidates = candidates;
+            if key == "Моя волна"
+                && app
+                    .store
+                    .db
+                    .borrow()
+                    .preferences
+                    .iter()
+                    .any(|s| s == "Любимое+новое")
+                && let Some(likes) = app.account.borrow().pages.get(account::LIKES)
+            {
+                candidates.extend(likes.tracks.clone())
+            }
+            let mut db = app.store.db.borrow_mut();
+            let Some(p) = db.pools.get(&key).filter(|p| p.updated_at == version) else {
+                return;
+            };
+            let extra = select(candidates, &current, p, &db, &known, key == "Моя волна", 12);
+            if extra.len() < 10 {
+                return;
+            }
+            let next = db.pools.get_mut(&key).unwrap().append(&current, extra);
+            drop(db);
+            app.store.save();
+            let next = Rc::new(next);
+            app.store.bind(&next, key, version);
+            app.player.replace_queue((next, index));
+            app.update_up();
+            app.refresh_queue_view();
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn track(i: usize) -> Track {
+        serde_json::from_value(serde_json::json!({"title":format!("Song {i}"),"urn":format!("soundcloud:tracks:{i}"),"permalink_url":format!("https://soundcloud.com/a/{i}?x=1"),"user":{"username":format!("Artist {}",i%7)},"duration":180000})).unwrap()
+    }
+    #[test]
+    fn refill_preserves_order_version_and_cooldown() {
+        let mut pool = Pool {
+            updated_at: 101,
+            tracks: (0..40).map(track).collect(),
+            ..Default::default()
+        };
+        let q: Vec<_> = pool.tracks.iter().filter_map(Track::song).collect();
+        pool.played_ids.insert(id(&track(41).song().unwrap()));
+        let mut db = Database::default();
+        db.penalties.insert("artist 0".into(), 1);
+        let extra = select(
+            (0..90).map(track).collect(),
+            &q,
+            &pool,
+            &db,
+            &HashSet::new(),
+            true,
+            12,
+        );
+        assert_eq!(extra.len(), 12);
+        assert!(extra.iter().all(|t| t.title != "Song 41"
+            && artist(&t.song().unwrap()) != "artist 0"
+            && !t.permalink_url.contains('?')));
+        let next = pool.append(&q, extra);
+        assert_eq!(next.len(), 52);
+        assert!(q.iter().zip(&next).all(|(a, b)| a.url == b.url));
+        assert_eq!(next.iter().map(id).collect::<HashSet<_>>().len(), 52);
+        for w in next.windows(4) {
+            assert_eq!(w.iter().map(artist).collect::<HashSet<_>>().len(), 4)
+        }
+        assert_eq!(pool.tracks.len(), 50);
+        assert_eq!(pool.updated_at, 101);
+    }
+    #[test]
+    fn pins_require_soundcloud_and_valid_segment() {
+        let u = "https://soundcloud.com/discover/sets/personalized-tracks::user-1:abc?utm=1";
+        assert_eq!(
+            personalized(u).as_deref(),
+            Some("soundcloud:system-playlists:personalized-tracks::user-1:abc")
+        );
+        for bad in [
+            u.replace("soundcloud.com", "soundcloud.com.invalid"),
+            u.replace("user-1", "%2f"),
+            u.replace("user-1", "x/y"),
+        ] {
+            assert!(personalized(&bad).is_none())
+        }
+    }
+    #[test]
+    fn restart_isolation_and_expiry() {
+        let root = std::env::temp_dir().join(glib::uuid_string_random().as_str());
+        let store = Store::default();
+        let path = root.join("one.json");
+        store.open(path.clone());
+        let p = Pool {
+            tracks: vec![track(1)],
+            updated_at: 10,
+            played_ids: HashSet::from(["42".into()]),
+            ..Default::default()
+        };
+        let mixes = build(&[track(1).permalink_url], &History::default(), 0);
+        assert!(mixes[0].valid(&p, 86409));
+        assert!(!mixes[0].valid(&p, 86410));
+        assert!(mixes[1].valid(&p, 86410));
+        assert!(!mixes[1].valid(&p, 604810));
+        store.db.borrow_mut().pools.insert("mix".into(), p);
+        assert!(store.save());
+        let order = Rc::new(vec![track(1).song().unwrap()]);
+        store.bind(&order, "mix".into(), 10);
+        store.open(root.join("two.json"));
+        assert!(store.source(&order).is_none());
+        assert!(store.db.borrow().pools.is_empty());
+        store.open(path);
+        assert!(store.db.borrow().pools["mix"].played_ids.contains("42"));
+        std::fs::remove_dir_all(root).unwrap()
+    }
+    #[test]
+    #[ignore = "GTK, локальные данные миксов и ленты"]
+    fn mix_window() {
+        gtk::disable_setlocale();
+        gtk::test_synced(|| {
+            let application = gtk::Application::builder()
+                .application_id(APP_ID)
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            application.register(gio::Cancellable::NONE).unwrap();
+            let app = build_window(&application, false);
+            let win = app.window.upgrade().unwrap();
+            let lib: Vec<_> = (0..85)
+                .map(|i| {
+                    let mut s = track(i).song().unwrap();
+                    s.url = Url::parse(&format!("file:///tmp/{i}.wav")).unwrap();
+                    s.urn = None;
+                    s
+                })
+                .collect();
+            app.local_songs.replace(lib.clone());
+            let (q, v) = app.store.local("Мой день", lib[..40].to_vec(), &lib, false);
+            app.player.replace_queue((q.clone(), 33));
+            app.mix_step();
+            assert_eq!(app.player.queue().unwrap().0.len(), 40);
+            app.player.replace_queue((q.clone(), 34));
+            app.mix_step();
+            app.mix_step();
+            let (next, index) = app.player.queue().unwrap();
+            assert_eq!((next.len(), index), (52, 34));
+            assert!(app.store.linked(&q, &next));
+            assert_eq!(app.store.source(&next).unwrap().1, v);
+            let m = build(&[track(1).permalink_url], &History::default(), 0).remove(0);
+            let pool = Pool {
+                tracks: (0..40).map(track).collect(),
+                updated_at: now(),
+                ..Default::default()
+            };
+            app.store
+                .db
+                .borrow_mut()
+                .pools
+                .insert(m.key(), pool.clone());
+            app.api_enabled.set(true);
+            app.guest.set(false);
+            app.play_mix(m, false);
+            app.less(&lib[1]);
+            assert_eq!(app.player.queue().unwrap().1, 34);
+            let wait = || glib::timeout_future(std::time::Duration::from_millis(130));
+            glib::MainContext::default().block_on(async{
+                design::apply(&win,"classic");wait().await;
+                app.reset_results();app.filtered(pool.tracks.clone());wait().await;
+                assert!(app.results.first_child().unwrap().has_css_class("track"));
+                app.reset_results();
+                let t=track(5);let song=t.song().unwrap();let (wave,markers)=app.waveform(&t,&song);
+                let page=serde_json::from_str(r#"{"collection":[{"timestamp":11000,"body":"Hey","user":{"username":"Mira"}}]}"#).unwrap();
+                markers.add(&app,&song,&page);app.results.append(&wave);
+                design::apply(&win,"sc-dark");wait().await;
+                let menu = std::iter::successors(app.player.bar.first_child(), |w| w.next_sibling())
+                    .filter_map(|w| w.downcast::<gtk::MenuButton>().ok())
+                    .find(|b| b.icon_name().as_deref()==Some("view-more-symbolic"))
+                    .expect("Меню действий доступно в обеих раскладках");
+                menu.popup();
+                wait().await;
+            });
+            win.close();
+        });
+    }
+}

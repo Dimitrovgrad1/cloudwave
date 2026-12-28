@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=CloudWave
+GenericName=Музыкальный плеер
+Comment=Личные миксы и медиатека SoundCloud
+Exec=cloudwave %u
+MimeType=x-scheme-handler/cloudwave;
+Icon=io.github.cloudwave
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=CloudWave;SoundCloud;Музыка;
+StartupWMClass=cloudwave

@@ -1,0 +1,600 @@
+use super::*;
+mod pool;
+pub use pool::Store;
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Listen {
+    url: String,
+    title: String,
+    plays: u32,
+    #[serde(default)]
+    author: String,
+    #[serde(default)]
+    artwork: Option<String>,
+}
+
+#[derive(Default)]
+pub struct History {
+    path: Option<PathBuf>,
+    entries: Vec<Listen>,
+}
+
+impl History {
+    pub fn open(path: PathBuf) -> Self {
+        let entries = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Vec<Listen>>(&bytes) {
+                Ok(entries) => entries,
+                Err(_) => return Self::default(),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+            Err(_) => return Self::default(),
+        };
+        Self {
+            path: Some(path),
+            entries,
+        }
+    }
+
+    pub fn recent(&self) -> Vec<Song> {
+        self.entries
+            .iter()
+            .take(8)
+            .filter_map(|e| {
+                Some(Song {
+                    url: public_link(&e.url)?,
+                    title: e.title.clone(),
+                    author: e.author.clone(),
+                    artwork: e.artwork.as_deref().and_then(cdn_url),
+                    urn: None,
+                })
+            })
+            .collect()
+    }
+    pub fn record(&mut self, song: &Song) {
+        let Some(url) =
+            public_link(song.url.as_str()).or_else(|| crate::import::local_file(song.url.as_str()))
+        else {
+            return;
+        };
+        let plays = self
+            .entries
+            .iter()
+            .find(|item| item.url == url.as_str())
+            .map_or(1, |item| item.plays.saturating_add(1));
+        self.entries.retain(|entry| entry.url != url.as_str());
+        self.entries.insert(
+            0,
+            Listen {
+                url: url.to_string(),
+                title: song.title.clone(),
+                author: song.author.clone(),
+                artwork: song
+                    .artwork
+                    .as_ref()
+                    .and_then(|u| cdn_url(u.as_str()))
+                    .map(|mut u| {
+                        u.set_query(None);
+                        u.set_fragment(None);
+                        u.to_string()
+                    }),
+                plays,
+            },
+        );
+        self.entries.truncate(80);
+        if let Some(path) = &self.path {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(bytes) = serde_json::to_vec(&self.entries) {
+                let _ = gio::File::for_path(path).replace_contents(
+                    &bytes,
+                    None,
+                    false,
+                    gio::FileCreateFlags::PRIVATE,
+                    gio::Cancellable::NONE,
+                );
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum Kind {
+    Daily,
+    Search(String),
+    Genre(usize),
+    Fresh,
+    System(String, Vec<Track>),
+    Blend(u64),
+    Discover,
+    Station,
+    Replay,
+    Local(Vec<Song>),
+}
+
+#[derive(Clone)]
+pub struct Mix {
+    pub title: String,
+    pub subtitle: String,
+    kind: Kind,
+    seeds: Vec<Url>,
+    known: HashSet<Url>,
+    day: usize,
+}
+
+fn combine(lists: Vec<Vec<Track>>, exclude: &HashSet<Url>, day: usize) -> Vec<Track> {
+    let mut seen = exclude.clone();
+    let mut result = vec![];
+    let mut lists: Vec<_> = lists
+        .into_iter()
+        .map(|mut list| {
+            if !list.is_empty() {
+                let shift = day % list.len().min(12);
+                list.rotate_left(shift);
+            }
+            list.into_iter()
+        })
+        .collect();
+    loop {
+        let previous = result.len();
+        for list in &mut lists {
+            if let Some(track) = list.find(|t| t.song().is_some_and(|s| seen.insert(s.url))) {
+                result.push(track);
+                if result.len() == 250 {
+                    return result;
+                }
+            }
+        }
+        if previous == result.len() {
+            return result;
+        }
+    }
+}
+
+impl Mix {
+    pub fn genre(title: &str, term: &str) -> Self {
+        Self {
+            title: title.into(),
+            subtitle: term.into(),
+            kind: Kind::Search(term.into()),
+            seeds: vec![],
+            known: HashSet::new(),
+            day: 0,
+        }
+    }
+    pub fn is_local(&self) -> bool {
+        matches!(self.kind, Kind::Local(_))
+    }
+    pub fn load(&self, session: Arc<Mutex<Option<Session>>>) -> Result<Vec<Track>, String> {
+        let mut lists = vec![];
+        let mut error = None;
+        if let Kind::Search(query) = &self.kind {
+            return session
+                .lock()
+                .map_err(|_| "Ошибка сеанса")?
+                .as_mut()
+                .ok_or("Войди через SoundCloud")?
+                .search(query);
+        }
+        if let Kind::System(urn, fallback) = &self.kind {
+            let mut guard = session.lock().map_err(|_| "Ошибка сеанса")?;
+            let api = guard.as_mut().ok_or("Войди через SoundCloud")?;
+            return match api.system_playlist(urn) {
+                Ok(p) => Ok(p.tracks),
+                Err(_) if !fallback.is_empty() => Ok(fallback.clone()),
+                Err(e) => Err(e),
+            };
+        }
+        for seed in &self.seeds {
+            // Release the credential lock between seeds to let playback requests through.
+            let response = (|| {
+                let mut guard = session.lock().map_err(|_| "Ошибка подключения к API.")?;
+                let api = guard.as_mut().ok_or("Подключи SoundCloud в настройках.")?;
+                let track = match api.resolve(seed)? {
+                    CatalogItem::Track(track) => *track,
+                    CatalogItem::Playlist(list) => return Ok(list.tracks),
+                };
+                if matches!(self.kind, Kind::Replay) {
+                    return Ok(vec![track]);
+                }
+                let urn = track.urn.as_deref().ok_or("У трека нет идентификатора.")?;
+                let mut tracks = match api.station(urn) {
+                    Ok(list) => list.tracks,
+                    Err(_) if matches!(self.kind, Kind::Daily) => Vec::new(),
+                    Err(error) => return Err(error),
+                };
+                if matches!(self.kind, Kind::Daily) {
+                    tracks.push(track);
+                }
+                Ok::<_, String>(tracks)
+            })();
+            match response {
+                Ok(tracks) => lists.push(tracks),
+                Err(message) => {
+                    let limited = message.contains("ограничил");
+                    error = Some(message);
+                    if limited {
+                        break;
+                    }
+                }
+            }
+        }
+        let exclude = match self.kind {
+            Kind::Discover => self.known.clone(),
+            Kind::Station => self.seeds.iter().cloned().collect(),
+            _ => HashSet::new(),
+        };
+        let tracks = combine(lists, &exclude, self.day);
+        if tracks.is_empty() {
+            return Err(error.unwrap_or_else(|| {
+                "Не нашлось доступных треков. Попробуй другую подборку.".into()
+            }));
+        }
+        Ok(tracks)
+    }
+}
+
+pub fn build(bookmarks: &[String], history: &History, day: usize) -> Vec<Mix> {
+    let saved: Vec<_> = bookmarks.iter().filter_map(|s| public_link(s)).collect();
+    let recent: Vec<_> = history
+        .entries
+        .iter()
+        .filter_map(|e| public_link(&e.url))
+        .collect();
+    let mut favorites = history.entries.clone();
+    favorites.sort_by_key(|e| std::cmp::Reverse(e.plays));
+    let known: HashSet<_> = saved.iter().chain(&recent).cloned().collect();
+    if known.is_empty() {
+        return vec![];
+    }
+    let mut ranked = vec![];
+    let mut push = |url: Url| {
+        if !ranked.contains(&url) {
+            ranked.push(url)
+        }
+    };
+    if let Some(url) = recent.first() {
+        push(url.clone());
+    }
+    if let Some(url) = saved.first() {
+        push(url.clone());
+    }
+    for e in favorites.iter().take(3) {
+        if let Some(url) = public_link(&e.url) {
+            push(url);
+        }
+    }
+    for u in saved.iter().chain(&recent) {
+        push(u.clone());
+    }
+    let mut seeds = ranked.clone();
+    if seeds.len() > 2 {
+        let n = seeds.len() - 1;
+        seeds[1..].rotate_left(day % n);
+    }
+    let daily = seeds.iter().take(3).cloned().collect();
+    let discover = seeds.iter().rev().take(3).cloned().collect();
+    let mix = |title: &str, subtitle: &str, kind, seeds, day| Mix {
+        title: title.into(),
+        subtitle: subtitle.into(),
+        kind,
+        seeds,
+        known: known.clone(),
+        day,
+    };
+    let mut mixes = vec![
+        mix(
+            "Моя волна",
+            if recent.is_empty() {
+                "По твоим закладкам"
+            } else if saved.is_empty() {
+                "По прослушиваниям"
+            } else {
+                "По закладкам и истории"
+            },
+            Kind::Daily,
+            daily,
+            day,
+        ),
+        mix(
+            "Открытия недели",
+            "Новое для тебя",
+            Kind::Discover,
+            discover,
+            day + 5,
+        ),
+        mix(
+            "На повторе",
+            if recent.is_empty() {
+                "Из медиатеки"
+            } else {
+                "Недавние треки"
+            },
+            Kind::Replay,
+            if recent.is_empty() {
+                saved
+            } else {
+                favorites
+                    .iter()
+                    .filter_map(|e| public_link(&e.url))
+                    .collect()
+            }
+            .into_iter()
+            .take(40)
+            .collect(),
+            0,
+        ),
+    ];
+    mixes.push(mix(
+        "Плейлист дня",
+        "Каждый день",
+        Kind::Daily,
+        seeds.iter().rev().take(4).cloned().collect(),
+        day + 1,
+    ));
+    for i in 0..3 {
+        mixes.push(mix(
+            &format!("Daily Mix {}", i + 1),
+            "По жанрам",
+            Kind::Genre(i),
+            seeds.iter().take(4).cloned().collect(),
+            day + i,
+        ));
+    }
+    mixes.push(mix(
+        "Новинки для тебя",
+        "Свежие релизы",
+        Kind::Fresh,
+        seeds.into_iter().take(4).collect(),
+        day,
+    ));
+    mixes
+}
+
+fn local_mixes(songs: &[Song], history: &History, day: usize) -> Vec<Mix> {
+    use std::hash::{Hash, Hasher};
+    let mut ranked: Vec<_> = songs
+        .iter()
+        .map(|song| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (day, &song.url).hash(&mut h);
+            let count = history
+                .entries
+                .iter()
+                .find(|e| e.url == song.url.as_str())
+                .map_or(0, |e| e.plays);
+            (song, h.finish(), count)
+        })
+        .collect();
+    let mut result = vec![];
+    let mut add = |title: &str, subtitle: &str, items: Vec<Song>| {
+        if !items.is_empty() {
+            result.push(Mix {
+                title: title.into(),
+                subtitle: subtitle.into(),
+                kind: Kind::Local(items),
+                day,
+                known: HashSet::new(),
+                seeds: vec![],
+            });
+        }
+    };
+    ranked.sort_unstable_by_key(|(_, shuffle, n)| shuffle / (1 + u64::from((*n).min(5))));
+    add(
+        "Мой день",
+        "Из файлов на устройстве",
+        ranked.iter().take(40).map(|t| t.0.clone()).collect(),
+    );
+    ranked.sort_by_key(|(_, _, n)| std::cmp::Reverse(*n));
+    add(
+        "На повторе",
+        "Чаще всего слушаешь",
+        ranked
+            .iter()
+            .take_while(|t| t.2 > 0)
+            .take(25)
+            .map(|t| t.0.clone())
+            .collect(),
+    );
+    if ranked.iter().any(|t| t.2 > 0) {
+        add(
+            "Открытия",
+            "Ещё не слушал в CloudWave",
+            ranked
+                .iter()
+                .rev()
+                .take_while(|t| t.2 == 0)
+                .take(25)
+                .map(|t| t.0.clone())
+                .collect(),
+        );
+    }
+    add("Все записи", "По названию", {
+        let mut all = songs.to_vec();
+        all.sort_by_cached_key(|s| s.title.to_lowercase());
+        all
+    });
+    result
+}
+
+impl App {
+    pub fn personal_mixes(&self) -> Vec<Mix> {
+        let library = self.library.borrow();
+        let mut saved = library.links.as_deref().unwrap_or(&[]).to_vec();
+        let cloud = self.account.borrow();
+        let mut history = History {
+            entries: self.history.borrow().entries.clone(),
+            ..History::default()
+        };
+        if let Some(page) = cloud.pages.get(account::LIKES) {
+            saved.extend(
+                page.tracks
+                    .iter()
+                    .filter_map(|t| t.song().map(|s| s.url.to_string())),
+            );
+        }
+        if let Some(page) = cloud.pages.get(account::RECENT) {
+            for song in page.tracks.iter().filter_map(Track::song) {
+                if !history.entries.iter().any(|e| e.url == song.url.as_str()) {
+                    history.entries.push(Listen {
+                        url: song.url.to_string(),
+                        title: song.title,
+                        author: song.author,
+                        artwork: None,
+                        plays: 1,
+                    });
+                }
+            }
+        }
+        let day = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            / 86400;
+        if (self.guest.get() || !self.api_enabled.get()) && !self.local_songs.borrow().is_empty() {
+            return local_mixes(&self.local_songs.borrow(), &history, day as usize);
+        }
+        let mut mixes = build(&saved, &history, day as usize);
+        if cloud.user.is_some()
+            && let Some(m) = mixes.first_mut()
+        {
+            m.subtitle = "По твоей медиатеке и истории".into();
+        }
+        self.store.extend(&mut mixes);
+        mixes
+    }
+    pub fn play_mix(self: &Rc<Self>, mix: Mix, autoplay: bool) {
+        if let Kind::Local(songs) = mix.kind {
+            let (order, _) = self
+                .store
+                .local(&mix.title, songs, &self.local_songs.borrow(), false);
+            self.detail_page(&mix.title);
+            self.details.append(&label(&mix.title, "heading"));
+            let save = gtk::Button::with_label("Сохранить как плейлист");
+            self.details.append(&save);
+            if mix.title != "Все записи" {
+                let refresh = gtk::Button::with_label("Обновить микс");
+                self.details.append(&refresh);
+                let name = mix.title.clone();
+                refresh.connect_clicked(glib::clone!(
+                    #[weak(rename_to=app)]
+                    self,
+                    move |_| {
+                        let Some(mut item) =
+                            app.personal_mixes().into_iter().find(|m| m.title == name)
+                        else {
+                            return;
+                        };
+                        if let Kind::Local(songs) = &mut item.kind {
+                            if songs.len() > 1 {
+                                songs.rotate_left(1)
+                            }
+                            app.store
+                                .local(&name, songs.clone(), &app.local_songs.borrow(), true);
+                        }
+                        app.play_mix(item, false)
+                    }
+                ));
+            }
+            let name = mix.title.clone();
+            save.connect_clicked(glib::clone!(
+                #[weak(rename_to=app)]
+                self,
+                #[strong]
+                order,
+                move |_| app.local_playlist(name.clone(), &order)
+            ));
+            if autoplay && !order.is_empty() {
+                self.player.start_queue((order.clone(), 0));
+            }
+            self.rows(&self.details, order.len(), 0, move |app, i| {
+                app.track_row(
+                    order[i].clone(),
+                    None,
+                    Some((order.clone(), i)),
+                    None,
+                    false,
+                )
+            });
+            return;
+        }
+        self.open_mix(mix, autoplay, false);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn track(id: usize) -> Track {
+        serde_json::from_value(serde_json::json!({"title":id.to_string(),"permalink_url":format!("https://soundcloud.com/test/{id}")})).unwrap()
+    }
+    #[test]
+    fn interleaves_stations_without_repeats_blocked_or_known_tracks() {
+        let mut blocked = track(5);
+        blocked.access = Some("blocked".into());
+        let songs = combine(
+            vec![
+                vec![track(1), track(2), blocked, track(3)],
+                vec![track(2), track(4), track(3)],
+            ],
+            &HashSet::from([track(1).song().unwrap().url]),
+            0,
+        );
+        assert_eq!(
+            songs.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
+            ["2", "4", "3"]
+        );
+    }
+    #[test]
+    fn offline_mix_uses_only_the_current_library() {
+        let local: Vec<_> = (0..60)
+            .map(|i| {
+                let mut s = track(i).song().unwrap();
+                s.url = Url::parse(&format!("file:///tmp/{i}.wav")).unwrap();
+                s
+            })
+            .collect();
+        let mut h = History::default();
+        for i in [3, 0, 3] {
+            h.record(&local[i]);
+        }
+        let mixes = local_mixes(&local, &h, 0);
+        let get = |i: usize| match &mixes[i].kind {
+            Kind::Local(v) => v,
+            _ => panic!(),
+        };
+        assert_eq!(get(0).len(), 40);
+        assert_eq!(get(1)[0].url, local[3].url);
+        assert_eq!(get(1).len(), 2);
+        assert!(
+            get(2)
+                .iter()
+                .all(|s| s.url != local[0].url && s.url != local[3].url)
+        );
+        assert_eq!(get(3).len(), 60);
+        assert!(h.recent().is_empty());
+        assert!(build(&[], &h, 0).is_empty());
+    }
+    #[test]
+    fn history_persists_counts_and_changes_seeds() {
+        let path =
+            std::env::temp_dir().join(format!("cloudwave-history-{}", glib::uuid_string_random()));
+        let mut h = History::open(path.clone());
+        assert!(build(&[], &h, 1).is_empty());
+        let saved = vec![track(1).permalink_url];
+        assert_eq!(build(&saved, &h, 0)[0].seeds.len(), 1);
+        for id in [2, 3, 2] {
+            h.record(&track(id).song().unwrap());
+        }
+        let h = History::open(path.clone());
+        assert_eq!(h.entries.len(), 2);
+        assert_eq!(h.entries[0].plays, 2);
+        let mixes = build(&saved, &h, 0);
+        assert_eq!(mixes[0].seeds[0], track(2).song().unwrap().url);
+        assert_eq!(mixes[1].known.len(), 3);
+        assert_eq!(mixes[2].seeds.len(), 2);
+        std::fs::remove_file(path).unwrap();
+    }
+}

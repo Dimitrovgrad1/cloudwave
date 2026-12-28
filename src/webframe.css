@@ -1,0 +1,58 @@
+/* SoundCloud's top navigation sits on the same baseline as the discover grid. */
+.cloudwave.soundcloud.classic .web-ribbon { background: #fff; color: #121212; }
+.cloudwave.soundcloud.sc-dark .web-ribbon { background: #121212; color: #fff; }
+.cloudwave.soundcloud .web-ribbon .toolbar {
+  min-height: 46px; padding: 0 16px; border: 0; background: transparent; color: inherit;
+}
+.cloudwave.soundcloud .web-ribbon .toolbar .tabs,
+.cloudwave.soundcloud .web-ribbon .toolbar button {
+  background: transparent; color: inherit; margin: 0; padding: 0; border: 0;
+  box-shadow: none; border-radius: 0; text-shadow: none;
+  font-size: 14px; font-weight: 500;
+}
+.cloudwave.soundcloud .web-ribbon .toolbar button label,
+.cloudwave.soundcloud .web-ribbon .toolbar button.nav-button.current label,
+.cloudwave.soundcloud .web-ribbon .toolbar button image,
+.cloudwave.soundcloud .web-ribbon .toolbar button drawingarea { color: inherit; }
+.cloudwave.soundcloud .web-ribbon .toolbar button.web-home { min-width: 48px; margin-right: 22px; }
+.cloudwave.soundcloud .web-ribbon .toolbar button.nav-button,
+.cloudwave.soundcloud .web-ribbon .toolbar button.web-upload {
+  min-height: 46px; margin: 0 12px; opacity: .66;
+}
+.cloudwave.soundcloud .web-ribbon .toolbar button.nav-button.current {
+  background: transparent; color: inherit; box-shadow: inset 0 -2px currentColor; opacity: 1;
+}
+.cloudwave.soundcloud .web-ribbon .toolbar button.nav-button:hover,
+.cloudwave.soundcloud .web-ribbon .toolbar button.web-upload:hover { opacity: 1; }
+.cloudwave.soundcloud .web-ribbon entry.search-entry.web-query {
+  min-height: 30px; padding: 0 10px 0 12px; margin: 0 20px; border-radius: 4px;
+  box-shadow: none; border: none; color: inherit; caret-color: currentColor;
+  font-size: 14px; font-weight: 400;
+}
+.cloudwave.soundcloud.classic .web-ribbon entry.web-query { background: #f3f3f3; }
+.cloudwave.soundcloud.sc-dark .web-ribbon entry.web-query { background: #303030; }
+.cloudwave.soundcloud.classic .web-ribbon entry.web-query placeholder { color: #666; }
+.cloudwave.soundcloud.sc-dark .web-ribbon entry.web-query placeholder { color: #999; }
+.cloudwave.soundcloud .web-ribbon entry.web-query image { color: inherit; margin: 0; }
+.cloudwave.soundcloud .web-ribbon .toolbar button.avatar {
+  border-radius: 50%; min-height: 28px; min-width: 28px; margin: 0 10px;
+}
+.cloudwave.soundcloud .web-ribbon .toolbar button.web-login {
+  border-radius: 4px; padding: 0 16px; min-height: 28px; margin: 0 8px; font-weight: 600;
+}
+.cloudwave.soundcloud.classic .web-ribbon .toolbar button.web-login { background: #121212; color: white; }
+.cloudwave.soundcloud.sc-dark .web-ribbon .toolbar button.web-login { background: white; color: #121212; }
+.cloudwave.soundcloud .web-ribbon .toolbar button.web-login:hover { opacity: .84; }
+.cloudwave.soundcloud .web-ribbon .toolbar button.web-tool,
+.cloudwave.soundcloud .web-ribbon .toolbar .web-more > button { min-width: 36px; min-height: 32px; }
+.cloudwave.soundcloud .web-ribbon .toolbar button.caption { font-weight: 400; font-size: 16px; min-width: 28px; opacity: .7; }
+.cloudwave.soundcloud .web-ribbon .toolbar button.web-tool:hover,
+.cloudwave.soundcloud .web-ribbon .toolbar .web-more > button:hover,
+.cloudwave.soundcloud .web-ribbon .toolbar .web-more popover button:hover,
+.cloudwave.soundcloud .web-ribbon .toolbar button.caption:hover { opacity: 1; background: alpha(currentColor,.08); }
+.cloudwave.soundcloud .web-ribbon .toolbar .web-more popover button { padding: 4px 12px; border-radius: 4px; }
+.cloudwave.soundcloud.small-window .web-ribbon .toolbar { padding: 0 10px; }
+.cloudwave.soundcloud.small-window .web-ribbon .toolbar button.web-home { margin-right: 8px; }
+.cloudwave.soundcloud.small-window .web-ribbon .toolbar button.nav-button { margin: 0 6px; font-size: 13px; }
+.cloudwave.soundcloud.small-window .web-ribbon .toolbar button.caption { min-width: 24px; }
+.cloudwave.soundcloud.small-window .web-ribbon entry.search-entry.web-query { margin: 0 8px; }

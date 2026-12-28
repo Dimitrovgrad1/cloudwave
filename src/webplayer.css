@@ -1,0 +1,126 @@
+/* The full-width strip frames a centred transport with a fluid timeline. */
+.cloudwave.soundcloud .web-player-strip {
+    padding: 0 16px;
+    border-top: 1px solid #e5e5e5;
+}
+.cloudwave.soundcloud.classic .web-player-strip {
+    background: #fff;
+    color: #121212;
+}
+.cloudwave.soundcloud.sc-dark .web-player-strip {
+    background: #121212;
+    color: #fff;
+    border-color: #303030;
+}
+.cloudwave.soundcloud .web-player-strip .player-bar {
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    color: inherit;
+    min-height: 47px;
+    padding: 0;
+    margin: 0;
+    transition: none;
+}
+.cloudwave.soundcloud .player-bar > button.transport,
+.cloudwave.soundcloud .player-bar > button.play,
+.cloudwave.soundcloud .player-bar > button.player-info,
+.cloudwave.soundcloud .player-bar button.player-like,
+.cloudwave.soundcloud .player-bar > menubutton > button {
+    background: transparent;
+    color: inherit;
+    border: 0;
+    box-shadow: none;
+    padding: 0;
+    min-height: 36px;
+    min-width: 32px;
+    animation: none;
+    -gtk-icon-size: 18px;
+}
+.cloudwave.soundcloud .player-bar > button.play {
+    -gtk-icon-size: 22px;
+}
+.cloudwave.soundcloud .player-bar > button.transport:checked,
+.cloudwave.soundcloud .player-bar > button.transport:hover,
+.cloudwave.soundcloud .player-bar > button.play:hover,
+.cloudwave.soundcloud .player-bar button.player-like:hover label,
+.cloudwave.soundcloud .player-bar > menubutton > button:hover,
+.cloudwave.soundcloud .player-bar label.time.elapsed {
+    color: #ff5500;
+    background: transparent;
+}
+.cloudwave.soundcloud .player-bar .cover {
+    border-radius: 3px;
+}
+.cloudwave.soundcloud .player-bar > menubutton.player-volume {
+    margin-right: 10px;
+}
+.cloudwave.soundcloud .player-bar > button.player-info {
+    padding-left: 4px;
+}
+.cloudwave.soundcloud .player-bar button.player-like label {
+    font-size: 18px;
+    color: inherit;
+}
+.cloudwave.soundcloud .player-bar button.player-info label {
+    color: inherit;
+    font-weight: 400;
+    font-size: 13px;
+    min-width: 160px;
+}
+.cloudwave.soundcloud.classic .player-bar button.player-info label.subtitle {
+    font-size: 12px;
+    color: #666;
+}
+.cloudwave.soundcloud.sc-dark .player-bar button.player-info label.subtitle {
+    font-size: 12px;
+    color: #999;
+}
+.cloudwave.soundcloud.compact .player-bar button.player-info label {
+    min-width: 90px;
+}
+.cloudwave.soundcloud .player-bar label.time {
+    color: inherit;
+    padding: 0 8px;
+    font-size: 11px;
+}
+.cloudwave.soundcloud .player-bar > scale {
+    padding: 0;
+}
+.cloudwave.soundcloud .player-bar > scale trough {
+    min-height: 2px;
+    background: #ccc;
+    border: 0;
+    box-shadow: none;
+}
+.cloudwave.soundcloud.sc-dark .player-bar > scale trough {
+    background: #555;
+}
+.cloudwave.soundcloud .player-bar > scale highlight,
+.cloudwave.soundcloud .player-bar > scale slider,
+.cloudwave.soundcloud .player-volume scale slider {
+    background: #ff5500;
+    border: 0;
+    box-shadow: none;
+    min-height: 2px;
+}
+.cloudwave.soundcloud .player-bar > scale highlight {
+    margin: 0;
+    min-width: 0;
+}
+.cloudwave.soundcloud .player-bar > scale slider {
+    margin: -3px 0;
+    min-width: 8px;
+    min-height: 8px;
+    opacity: 0;
+}
+.cloudwave.soundcloud .player-bar > scale:hover slider,
+.cloudwave.soundcloud .player-bar > scale:focus-visible slider {
+    opacity: 1;
+}
+.cloudwave.soundcloud .player-volume scale slider {
+    margin: 0 -3px;
+    min-height: 10px;
+    min-width: 10px;
+}

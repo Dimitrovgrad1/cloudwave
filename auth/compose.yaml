@@ -1,0 +1,25 @@
+name: alasca
+services:
+  alasca-auth:
+    image: node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
+    restart: unless-stopped
+    user: "10001:10001"
+    working_dir: /app
+    command: ["node", "server.mjs"]
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    pids_limit: 64
+    mem_limit: 128m
+    environment:
+      LISTEN: 0.0.0.0
+      KEY_FILE: /run/key.json
+    volumes:
+      - ./server.mjs:/app/server.mjs:ro
+      - ./worker.mjs:/app/worker.mjs:ro
+      - ./private/config.json:/run/key.json:ro
+    networks: [proxy]
+networks:
+  proxy:
+    external: true
+    name: forework_default

@@ -1,0 +1,150 @@
+name: CloudWave Release
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CLOUDWAVE_REPOSITORY: ${{ github.repository }}
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: cloudwave-release-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-binutils
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-glib-networking
+            mingw-w64-ucrt-x86_64-gsettings-desktop-schemas
+            mingw-w64-ucrt-x86_64-librsvg
+            mingw-w64-ucrt-x86_64-adwaita-icon-theme
+            mingw-w64-ucrt-x86_64-mpv
+            mingw-w64-ucrt-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-ntldd
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-python-certifi
+      - name: Locate Inno Setup
+        shell: pwsh
+        run: |
+          $compiler = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $compiler) {
+            $paths = @("$env:ProgramFiles\Inno Setup 7\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")
+            if (-not ($paths | Where-Object { Test-Path $_ })) {
+              choco install innosetup -y --no-progress
+            }
+          }
+      - name: Build and collect the Windows runtime
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          pkg-config --atleast-version=4.10 gtk4
+          pkg-config --modversion mpv
+          cargo build --release --locked
+          ./packaging/windows.sh target/release/cloudwave.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: |
+            dist/*_x64-setup.exe
+            dist/*_x64-portable.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libgtk-4-dev libmpv-dev libx11-dev xvfb xauth dbus-x11
+          rustup update stable --no-self-update
+          rustup default stable
+      - name: Test GTK and the login service
+        env:
+          GTK_A11Y: none
+          GDK_BACKEND: x11
+          GSK_RENDERER: cairo
+        run: |
+          cargo check --locked
+          cargo test --locked
+          node auth/test.mjs
+          for test in mix_window offline_window long_playlist switching_cost edit_import stage3_queue discover_window embedded_window browser_player_switches_layout; do
+            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" cargo test --locked "$test" -- --ignored
+          done
+      - name: Build Linux archive
+        run: |
+          cargo build --release --locked
+          ./packaging/linux.sh target/release/cloudwave
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/*_linux_x64.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate latest.json and SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "$tag" ]]; then
+            echo "Tag does not match Cargo.toml" >&2
+            exit 1
+          fi
+          if git rev-parse --verify "refs/tags/$tag" >/dev/null 2>&1; then
+            [[ $(git rev-list -n1 "$tag") == "$(git rev-parse HEAD)" ]]
+          fi
+          notes="packaging/notes/${tag#v}.md"
+          if [[ ! -s $notes ]]; then
+            notes="$RUNNER_TEMP/notes.md"
+            from=$(git describe --tags --match 'v*.*.*' --abbrev=0 HEAD^ 2>/dev/null || true)
+            git log --no-merges -n 40 --format='- %s' "${from:+$from..}HEAD" > "$notes"
+          fi
+          python3 packaging/release.py "$GITHUB_REPOSITORY" "$tag" "$notes"
+          (cd dist && sha256sum --check SHA256SUMS)
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "NOTES=$notes" >> "$GITHUB_ENV"
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          if [[ $TAG == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "CloudWave $TAG" --notes-file "$NOTES" "${flags[@]}" \
+            dist/CloudWave_* dist/SHA256SUMS dist/latest.json
