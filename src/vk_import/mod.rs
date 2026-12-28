@@ -3,30 +3,8 @@ mod transfer;
 
 pub(super) mod matching;
 
-pub(super) fn archive(text: &str) -> Vec<(String, String)> {
-    let Ok(data) = serde_json::from_str::<serde_json::Value>(text) else {
-        return vec![];
-    };
-    let lists = data
-        .get("playlists")
-        .or_else(|| data.pointer("/response/playlists"));
-    lists
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|v| {
-            let title = v.get("name").or_else(|| v.get("title"))?.as_str()?;
-            let rows = v
-                .get("items")
-                .or_else(|| v.get("tracks"))
-                .or_else(|| v.get("audios"))?;
-            if rows.as_array()?.is_empty() {
-                return None;
-            }
-            Some((title.into(), rows.to_string()))
-        })
-        .collect()
-}
+pub(super) mod files;
+pub(super) use files::archive;
 
 #[test]
 fn selects_lists_from_user_export() {
@@ -48,7 +26,7 @@ fn playlist_url(text: &str) -> Option<Url> {
     }
     let path = url.path().trim_end_matches('/');
     match url.host_str()? {
-        "m.vk.ru" | "vk.ru" | "vk.com" | "m.vk.com" => {
+        "m.vk.ru" | "vk.ru" | "vk.com" | "m.vk.com" | "www.vk.com" | "www.vk.ru" => {
             let id = path.strip_prefix("/music/playlist/")?;
             let mut chunks = id.split('_');
             chunks.next()?.parse::<i64>().ok()?;
@@ -98,14 +76,14 @@ fn structured(v: &serde_json::Value, out: &mut Vec<Entry>) {
             .as_str()
             .or_else(|| v["byArtist"][0]["name"].as_str());
         if let Some(a) = artist {
-            let mut e = Entry::new(&format!("{a} {title}"));
+            let mut e = Entry::from_parts(a, title);
             e.seconds = v["duration"].as_str().and_then(seconds);
             out.push(e);
         }
     }
 }
 
-fn metadata(html: &str) -> Vec<Entry> {
+pub(super) fn metadata(html: &str) -> Vec<Entry> {
     let mut items = vec![];
     for segment in html.split("data-audio=").skip(1) {
         let Some(quote @ ('\'' | '"')) = segment.chars().next() else {
@@ -118,7 +96,7 @@ fn metadata(html: &str) -> Vec<Entry> {
             continue;
         };
         if let (Some(a), Some(t)) = (row[4].as_str(), row[3].as_str()) {
-            let mut entry = Entry::new(&decode(&format!("{a} {t}")));
+            let mut entry = Entry::from_parts(&decode(a), &decode(t));
             entry.seconds = row[5].as_u64();
             items.push(entry);
         }
@@ -138,7 +116,7 @@ fn metadata(html: &str) -> Vec<Entry> {
             }
         }
     }
-    items.retain(|e| !e.query.is_empty() && e.query.chars().count() <= 350);
+    items.retain(Entry::valid);
     items
 }
 
@@ -150,11 +128,29 @@ pub(super) fn load(text: &str) -> Result<Vec<Entry>, String> {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "Не удалось открыть ссылку.")?;
-    let resp = client
-        .get(url)
-        .header("Accept", "text/html")
-        .send()
-        .map_err(|_| "Не удалось получить страницу.")?;
+    let mut page = url;
+    let mut redirects = 0;
+    let resp = loop {
+        let resp = client
+            .get(page.clone())
+            .header("Accept", "text/html")
+            .send()
+            .map_err(|_| "Не удалось получить страницу.")?;
+        if !resp.status().is_redirection() {
+            break resp;
+        }
+        redirects += 1;
+        let next = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| page.join(s).ok())
+            .and_then(|url| playlist_url(url.as_str()));
+        if redirects > 3 || next.is_none() {
+            return Err("Плейлист требует входа. Открой файл экспорта.".into());
+        }
+        page = next.unwrap();
+    };
     let error =
         "Список недоступен без входа или JavaScript. Вставь названия из браузера или выбери файл.";
     if !resp.status().is_success()

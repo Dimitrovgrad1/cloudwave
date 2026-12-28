@@ -22,7 +22,22 @@ fn clean(input: &str) -> String {
         rest = &rest[end + 1..];
     }
     out.push_str(rest);
-    finder::normal(&out.replace("feat.", " ").replace("ft.", " "))
+    let normalized = finder::normal(&out);
+    let mut result = Vec::new();
+    let mut words = normalized.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        if word == "official" && matches!(words.peek(), Some(&"audio" | &"video")) {
+            words.next();
+            continue;
+        }
+        if matches!(word, "feat" | "ft" | "featuring")
+            || (word == "prod" && words.peek() == Some(&"by"))
+        {
+            break;
+        }
+        result.push(word);
+    }
+    result.join(" ")
 }
 
 fn similarity(a: &str, b: &str) -> usize {
@@ -83,10 +98,28 @@ pub(in crate::import) async fn find(
     entry: Entry,
     owner: Option<u64>,
 ) -> Result<Option<Track>, String> {
-    let key = clean(&entry.query);
+    // Clean artist and title separately: a featured artist in a tag must
+    // never discard the track title during normalization.
+    let key = if !entry.title.is_empty() && entry.artist != "На устройстве" {
+        format!("{} {}", clean(&entry.artist), clean(&entry.title))
+            .trim()
+            .to_owned()
+    } else if let Some((a, t)) = entry
+        .query
+        .split_once(" — ")
+        .or_else(|| entry.query.split_once(" - "))
+    {
+        format!("{} {}", clean(a), clean(t)).trim().to_owned()
+    } else {
+        clean(&entry.query)
+    };
     if key.is_empty() || key.chars().count() > 350 {
         return Ok(None);
     }
+    // One rate budget across editors. A Retry-After also holds other
+    // batches back, without sleeping or holding the API lock on GTK.
+    static QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = QUEUE.lock().await;
     let mut delay = Duration::from_millis(250);
     for attempt in 0..4 {
         tokio::time::sleep(delay).await;
@@ -112,7 +145,18 @@ pub(in crate::import) async fn find(
         return Ok(tracks
             .into_iter()
             .filter(|t| t.song().is_some())
-            .filter_map(|t| Some((score(&key, entry.seconds, &t)?, t)))
+            .enumerate()
+            .filter_map(|(index, t)| {
+                let rank = score(&key, entry.seconds, &t)?;
+                let error = entry
+                    .seconds
+                    .zip(t.duration)
+                    .map_or(0, |(s, ms)| s.saturating_mul(1000).abs_diff(ms));
+                Some((
+                    (rank, std::cmp::Reverse(error), std::cmp::Reverse(index)),
+                    t,
+                ))
+            })
             .max_by_key(|(rank, _)| *rank)
             .map(|(_, t)| t));
     }
@@ -125,6 +169,12 @@ fn matches_cleaned_titles_and_duration() {
         clean("Имя — Трек (Official Audio) [vk.com] (Prod. by DJ) (feat. X)"),
         "имя трек"
     );
+    assert_eq!(
+        clean("Artist - Song Official Audio Prod. by DJ"),
+        "artist song"
+    );
+    assert_eq!(clean("A — Song feat. Guest"), "a song");
+    assert_eq!(clean("A — Song (Remix)"), "a song remix");
     let t:Track = serde_json::from_str(r#"{"title":"Sounds","user":{"username":"Test"},"duration":60000,"permalink_url":"https://soundcloud.com/test/sounds"}"#).unwrap();
     assert!(score("test sound", Some(65), &t).is_some());
     assert!(score("test sounds", Some(66), &t).is_none());

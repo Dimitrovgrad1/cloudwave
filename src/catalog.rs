@@ -3,6 +3,15 @@ use player::Queue;
 use soundcloud::{Comments, Playlist};
 
 impl App {
+    pub fn enqueue_song(self: &Rc<Self>, song: Song) {
+        let old = self.player.queue();
+        self.player.enqueue(song);
+        if let (Some((a, _)), Some((b, _))) = (old, self.player.queue()) {
+            self.store.inherit(&a, &b)
+        }
+        self.update_up();
+        self.refresh_queue_view();
+    }
     pub fn bind_player(self: &Rc<Self>) {
         self.player.info.connect_clicked(glib::clone!(
             #[weak(rename_to=app)]
@@ -456,13 +465,7 @@ impl App {
                 #[strong]
                 song,
                 move |button| {
-                    let old = app.player.queue();
-                    app.player.enqueue(song.clone());
-                    if let (Some((a, _)), Some((b, _))) = (old, app.player.queue()) {
-                        app.store.inherit(&a, &b)
-                    }
-                    app.update_up();
-                    app.refresh_queue_view();
+                    app.enqueue_song(song.clone());
                     button.set_icon_name("emblem-ok-symbolic");
                     button.set_tooltip_text(Some("Добавлено в очередь"));
                 }

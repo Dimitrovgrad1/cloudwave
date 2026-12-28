@@ -4,7 +4,9 @@
 )]
 mod account;
 mod actions;
+mod authlog;
 mod browse;
+mod browser;
 mod catalog;
 mod design;
 mod discord;
@@ -1330,17 +1332,16 @@ fn format_duration(milliseconds: u64) -> String {
 }
 
 fn open_url(url: &Url, status: &gtk::Label) {
+    let url = url.clone();
     let status = status.clone();
-    gio::AppInfo::launch_default_for_uri_async(
-        url.as_str(),
-        gio::AppLaunchContext::NONE,
-        gio::Cancellable::NONE,
-        move |result| {
-            if result.is_err() {
-                status.set_label("Не удалось открыть браузер по умолчанию.");
-            }
-        },
-    );
+    glib::spawn_future_local(async move {
+        if !gio::spawn_blocking(move || browser::open(&url))
+            .await
+            .unwrap_or(false)
+        {
+            status.set_label("Не удалось открыть ссылку. Проверь браузер по умолчанию для HTTPS.");
+        }
+    });
 }
 
 #[cfg(test)]

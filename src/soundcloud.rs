@@ -2,6 +2,7 @@
 pub mod cloud;
 #[path = "vault.rs"]
 mod vault;
+use crate::authlog;
 use std::io::Read;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -287,6 +288,17 @@ fn valid_comments_page(link: &Url, urn: &str) -> bool {
         && link.query().is_some()
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Connection {
+    client_id: String,
+    token_url: String,
+}
+fn bundled() -> Result<Connection, String> {
+    serde_json::from_str(include_str!("../cloudwave-login.json"))
+        .map_err(|_| "Не удалось прочитать параметры входа.".into())
+}
+
 pub struct Session {
     http: Client,
     entry: KeyringEntry,
@@ -319,19 +331,32 @@ impl Session {
     }
 
     pub fn load() -> Result<Option<Self>, String> {
-        if let Some(credentials) = Credentials::from_environment() {
-            return Self::new(credentials).map(Some);
-        }
-        let Some(entry) = KeyringEntry::load_saved() else {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Connection {
-                client_id: String,
-                token_url: String,
+        let config = bundled()?;
+        let saved = KeyringEntry::load_saved().filter(|e| {
+            let valid = match e.relay.as_deref() {
+                Some(url) => {
+                    url == config.token_url
+                        && e.credentials.id == config.client_id
+                        && e.credentials.secret.is_empty()
+                }
+                None => !e.credentials.secret.is_empty() && !e.credentials.id.is_empty(),
+            };
+            if !valid {
+                authlog::failure(
+                    "Восстановление",
+                    "Сохранённые параметры входа не совпали с конфигурацией",
+                );
             }
-            // Ship only public OAuth settings. A standalone executable must work too.
-            let config: Connection = serde_json::from_str(include_str!("../cloudwave-login.json"))
-                .map_err(|_| "Не удалось прочитать параметры входа.")?;
+            valid
+        });
+        let Some(entry) = saved else {
+            // Developer override is opt-in in debug builds only. The release
+            // executable is self-contained and cannot inherit an unrelated ID.
+            if cfg!(debug_assertions)
+                && let Some(credentials) = Credentials::from_environment()
+            {
+                return Self::new(credentials).map(Some);
+            }
             let mut session = Self::new(Credentials {
                 id: config.client_id,
                 secret: String::new(),
@@ -340,6 +365,7 @@ impl Session {
             session.token_url()?;
             return Ok(Some(session));
         };
+        authlog::mark("Восстановление из защищённого хранилища");
         let mut session = Self::new(entry.credentials)?;
         session.entry.relay = entry.relay;
         session.token_url()?;
@@ -362,7 +388,10 @@ impl Session {
         };
         let invalid = "Некорректный адрес сервера входа.";
         let url = Url::parse(endpoint).map_err(|_| invalid)?;
-        if !self.entry.credentials.secret.is_empty()
+        let config = bundled()?;
+        if endpoint != &config.token_url
+            || self.entry.credentials.id != config.client_id
+            || !self.entry.credentials.secret.is_empty()
             || self.entry.credentials.id.is_empty()
             || url.scheme() != "https"
             || url.host_str().is_none()
@@ -390,9 +419,11 @@ impl Session {
             fields.push(("client_secret", &self.entry.credentials.secret));
         }
         let url = self.token_url()?;
-        self.http
-            .post(url)
-            .header(ACCEPT, "application/json")
+        let mut request = self.http.post(url).header(ACCEPT, "application/json");
+        if self.entry.relay.is_some() {
+            request = request.header("X-CloudWave-Request-ID", authlog::id());
+        }
+        request
             .form(&fields)
             .build()
             .map_err(|_| "Не удалось подготовить запрос обмена токена.".into())
@@ -412,6 +443,7 @@ impl Session {
             } else {
                 "соединение не установлено"
             };
+            authlog::failure(stage, reason);
             format!("{stage} · {reason}. Начни вход заново.")
         })
     }
@@ -433,12 +465,20 @@ impl Session {
     ) -> Result<(User, bool), String> {
         let mut next = Self::new(self.entry.credentials.clone())?;
         next.entry.relay = self.entry.relay.clone();
+        authlog::mark("Начат обмен кода");
         let response = next.exchange(&crate::oauth::grant(code, verifier))?;
         let token = decode_token(response, next.entry.relay.is_some(), false)?;
         next.entry.token = Some(CachedToken::new(token, unix_time()));
         next.entry.pending_profile = true;
         next.remember = self.should_store_login(save);
+        if self.remember && !next.remember && KeyringEntry::forget_saved().is_err() {
+            authlog::failure("Хранилище", "Не удалось подтвердить очистку старого входа");
+        }
         *self = next;
+        // A crash during /me must not lose a single-use grant.
+        if self.remember && self.entry.save().is_err() {
+            authlog::failure("Сохранение токена", "Доступен только сеанс в памяти");
+        }
         self.complete_sign_in()
     }
 
@@ -448,6 +488,7 @@ impl Session {
         }
         // A failed /me is not an invalid grant. Keep the token, but do not expose any
         // account data until its stable user ID has been verified.
+        authlog::mark("Загрузка профиля /me");
         let response = self.get(&Url::parse("https://api.soundcloud.com/me").unwrap());
         self.finish_profile(response)
     }
@@ -456,14 +497,37 @@ impl Session {
         &mut self,
         response: Result<Response, String>,
     ) -> Result<(User, bool), String> {
+        let status = response.as_ref().ok().map(|r| r.status().as_u16());
         let result = response
             .map_err(|e| format!("Ошибка загрузки профиля /me · {e}"))
             .and_then(decode_profile);
+        let reason = if result.is_ok() {
+            None
+        } else {
+            Some(match status {
+                Some(401) => "Пользовательская авторизация отклонена",
+                Some(403) => "Доступ к /me запрещён",
+                Some(429) => "Лимит запросов профиля",
+                Some(200) => "Некорректный профиль",
+                Some(_) => "Ошибка профиля",
+                None => "Ошибка подключения или обновления токена",
+            })
+        };
+        authlog::record("Профиль /me", status, reason);
         if let Ok(user) = &result {
             self.entry.profile = Some(user.clone());
             self.entry.pending_profile = false;
         }
         let persisted = !self.remember || self.entry.save().is_ok();
+        if self.remember && !persisted {
+            authlog::failure("Сохранение сеанса", "Защищённое хранилище недоступно");
+        } else {
+            authlog::mark(if self.remember {
+                "Сеанс сохранён"
+            } else {
+                "Сеанс только в памяти"
+            });
+        }
         result.map(|u| (u, persisted))
     }
 
@@ -491,8 +555,8 @@ impl Session {
         self.entry.token = None;
         self.last_search = None;
         if self.remember {
-            self.entry.save()?;
             self.remember = false;
+            self.entry.save()?;
         }
         if !revoked {
             return Err("Локальный выход выполнен. Проверь доступ приложения в SoundCloud.".into());
@@ -811,6 +875,7 @@ impl Session {
             .and_then(|cached| cached.token.refresh_token.as_deref());
         let refreshed = match refresh {
             Some(refresh) => {
+                authlog::mark("Обновление токена");
                 let response =
                     self.exchange(&[("grant_type", "refresh_token"), ("refresh_token", refresh)])?;
                 Some(decode_token(response, self.entry.relay.is_some(), true)?)
@@ -851,7 +916,9 @@ impl Session {
                         == self.entry.profile.as_ref().and_then(|u| u.urn.as_ref())
             })
         {
-            let _ = self.entry.save();
+            if self.entry.save().is_err() {
+                authlog::failure("Обновление сеанса", "Ошибка хранилища");
+            }
         }
         Ok(())
     }
@@ -886,6 +953,27 @@ fn network_error(error: reqwest::Error) -> String {
     }
 }
 
+fn reason_label(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "invalid_client" => "Проверь регистрацию приложения",
+        "invalid_grant" => "Код или токен обновления истёк либо отозван",
+        "duplicate_code" => "Этот код уже использован",
+        "invalid_redirect" => "Не совпал адрес возврата",
+        "invalid_verifier" => "Некорректные параметры PKCE",
+        "invalid_scope" => "Не разрешён запрошенный доступ",
+        "unauthorized_client" => "Для приложения отключён этот вид входа",
+        "invalid_request" => "Неверные параметры запроса",
+        "access_denied" => "SoundCloud отклонил доступ",
+        "rate_limited" => "Слишком много запросов, повтори позже",
+        "upstream_timeout" => "Истекло время ожидания SoundCloud",
+        "upstream_unavailable" => "Нет связи с SoundCloud",
+        "invalid_token_response" => "Некорректный ответ SoundCloud",
+        "require_https" => "На сервере не подтверждено подключение HTTPS",
+        "origin_forbidden" => "Сервер отклонил заголовок Origin",
+        _ => return None,
+    })
+}
+
 fn decode_token(response: Response, relay: bool, refresh: bool) -> Result<Token, String> {
     let source = match response
         .headers()
@@ -904,13 +992,41 @@ fn decode_token(response: Response, relay: bool, refresh: bool) -> Result<Token,
     };
     let stage = format!("Ошибка {operation} токена · {source}");
     let status = response.status();
-    let token: Token = decode_at(response, &stage)?;
-    if token.access_token.trim().is_empty() || token.expires_in == 0 {
-        return Err(format!(
-            "{stage} (HTTP {}) · некорректный ответ.",
-            status.as_u16()
-        ));
+    let label = match (refresh, source) {
+        (true, "SoundCloud") => "Обновление токена · SoundCloud",
+        (false, "SoundCloud") => "Обмен кода · SoundCloud",
+        (true, _) => "Обновление токена · сервер CloudWave",
+        _ => "Обмен кода · сервер CloudWave",
+    };
+    let code = status.as_u16();
+    if !status.is_success() {
+        let reason = response
+            .headers()
+            .get("x-cloudwave-error")
+            .and_then(|v| v.to_str().ok())
+            .and_then(reason_label);
+        authlog::record(
+            label,
+            Some(code),
+            Some(reason.unwrap_or("Сервер отклонил запрос")),
+        );
+        if let Some(reason) = reason {
+            return Err(format!("{stage} (HTTP {code}) · {reason}."));
+        }
     }
+    let token: Token = decode_at(response, &stage).inspect_err(|_| {
+        if status.is_success() {
+            authlog::record(label, Some(code), Some("Неверный формат ответа"));
+        }
+    })?;
+    if token.access_token.trim().is_empty()
+        || token.expires_in == 0
+        || !token.access_token.bytes().all(|b| b.is_ascii_graphic())
+    {
+        authlog::record(label, Some(code), Some("Некорректные данные токена"));
+        return Err(format!("{stage} (HTTP {code}) · некорректный ответ."));
+    }
+    authlog::record(label, Some(code), None);
     Ok(token)
 }
 
@@ -1155,18 +1271,27 @@ mod tests {
             secret: String::new(),
         })
         .unwrap();
-        s.entry.relay = Some("https://example.invalid/token".into());
+        let config = bundled().unwrap();
+        s.entry.credentials.id = config.client_id.clone();
+        s.entry.relay = Some(config.token_url);
         let verifier = "v".repeat(43);
         let grant = crate::oauth::grant("a+b&c", &verifier);
         let request = s.exchange_request(&grant).unwrap();
         assert_eq!(request.method(), reqwest::Method::POST);
         assert!(request.headers().get("origin").is_none());
+        assert_eq!(
+            request.headers()["x-cloudwave-request-id"].as_bytes().len(),
+            36
+        );
         let form = std::str::from_utf8(request.body().unwrap().as_bytes().unwrap()).unwrap();
         let mut url = request.url().clone();
         url.set_query(Some(form));
         let fields: Vec<_> = url.query_pairs().collect();
         assert_eq!(fields.len(), 5);
-        for (k, v) in grant.into_iter().chain([("client_id", "demo")]) {
+        for (k, v) in grant
+            .into_iter()
+            .chain([("client_id", config.client_id.as_str())])
+        {
             assert!(fields.iter().any(|(a, b)| a == k && b == v));
         }
         let err = decode_token(mock_response(401, "secret-body"), true, false)
@@ -1179,6 +1304,39 @@ mod tests {
                 && !err.contains("secret")
         );
     }
+    #[test]
+    fn diagnostic_details_are_allowlisted_and_user_grant_is_never_replaced() {
+        assert_eq!(reason_label("arbitrary server data"), None);
+        assert!(reason_label("invalid_grant").is_some());
+        let mut denied = mock_response(403, "hidden provider response");
+        denied.headers_mut().insert(
+            "x-cloudwave-error",
+            HeaderValue::from_static("access_denied"),
+        );
+        let err = decode_token(denied, true, false).err().unwrap();
+        assert!(err.contains("HTTP 403") && err.contains("отклонил") && !err.contains("hidden"));
+        let error = decode_token(mock_response(401, "private info"), true, true)
+            .err()
+            .unwrap();
+        assert!(error.contains("обновления") && !error.contains("private"));
+        let mut s = Session::new(Credentials {
+            id: "demo".into(),
+            secret: "not-used".into(),
+        })
+        .unwrap();
+        s.entry.pending_profile = true;
+        s.entry.token = Some(CachedToken::new(
+            Token {
+                access_token: "test-only".into(),
+                refresh_token: None,
+                expires_in: 1,
+            },
+            0,
+        ));
+        assert!(s.ensure_token().unwrap_err().contains("истёк"));
+        assert_eq!(s.storage_status(), "Только в памяти");
+    }
+
     #[test]
     fn credentials_from_previous_releases_retain_rotated_tokens() {
         let mut entry: KeyringEntry =
@@ -1335,7 +1493,11 @@ mod tests {
         s.entry.relay = Some("https://example.org/token".into());
         assert!(s.token_url().is_err());
         s.entry.credentials.secret.clear();
-        assert_eq!(s.relay_host().as_deref(), Some("example.org"));
+        assert!(s.token_url().is_err());
+        let config = bundled().unwrap();
+        s.entry.credentials.id = config.client_id;
+        s.entry.relay = Some(config.token_url);
+        assert!(s.relay_host().is_some());
         for bad in [
             "http://example.org/token",
             "https://user@example.org/token",

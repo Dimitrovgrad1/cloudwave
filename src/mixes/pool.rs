@@ -24,6 +24,8 @@ struct Pool {
     tracks: Vec<Track>,
     played_ids: HashSet<String>,
     genre: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
     overlap: Option<usize>,
 }
 impl Pool {
@@ -43,7 +45,7 @@ pub struct Store {
     path: RefCell<Option<PathBuf>>,
     db: RefCell<Database>,
     queues: RefCell<Vec<QueueBinding>>,
-    loading: RefCell<HashSet<String>>,
+    loading: RefCell<HashSet<(String, u64)>>,
 }
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -58,13 +60,13 @@ fn artist(s: &Song) -> String {
     s.author.trim().to_lowercase()
 }
 fn personalized(input: &str) -> Option<String> {
-    let u = public_link(input)?;
+    let u =
+        public_link(input.trim()).or_else(|| public_link(&format!("https://{}", input.trim())))?;
     if u.host_str() != Some("soundcloud.com") {
         return None;
     }
-    let suffix = u
-        .path()
-        .strip_prefix("/discover/sets/personalized-tracks::")?;
+    let path = u.path().replace("%3A", ":").replace("%3a", ":");
+    let suffix = path.strip_prefix("/discover/sets/personalized-tracks::")?;
     if suffix.is_empty()
         || suffix.len() > 220
         || !suffix
@@ -169,7 +171,7 @@ impl Store {
         let rebuild = force || cached.is_empty() || now().saturating_sub(p.updated_at) >= 86400;
         let ordered = if rebuild {
             p.urls = items.iter().map(|s| s.url.to_string()).collect();
-            p.updated_at = now().max(p.updated_at + 1);
+            p.updated_at = now().max(p.updated_at.saturating_add(1));
             p.played_ids.clear();
             items
         } else {
@@ -201,6 +203,9 @@ impl Store {
         }
         for m in mixes {
             if let Some(p) = db.pools.get(&m.key()) {
+                if let Some(title) = &p.title {
+                    m.title = title.clone();
+                }
                 if let Some(g) = &p.genre {
                     m.subtitle = g.clone()
                 }
@@ -260,7 +265,7 @@ fn clean(t: &mut Track) {
     t.description = None;
 }
 fn select(
-    mut candidates: Vec<Track>,
+    candidates: Vec<Track>,
     queue: &[Song],
     pool: &Pool,
     db: &Database,
@@ -276,76 +281,138 @@ fn select(
     let mut urls: HashSet<_> = queue.iter().map(|s| s.url.clone()).collect();
     let mut recent: VecDeque<_> = queue.iter().rev().take(3).map(artist).collect();
     let has = |k: &str| wave && db.preferences.iter().any(|s| s == k);
-    candidates.retain(|t| {
-        let Some(s) = t.song() else { return false };
-        let ru = t
-            .title
-            .chars()
-            .any(|c| ('А'..='я').contains(&c) || matches!(c, 'Ё' | 'ё'));
-        !(has("RU") && !ru
-            || has("EN") && (ru || !t.title.chars().any(|c| c.is_ascii_alphabetic()))
-            || has("До 5 мин") && t.duration.is_none_or(|n| n > 300000)
-            || has("Без мата")
-                && (t.explicit == Some(true) || t.title.to_lowercase().contains("explicit"))
-            || has("Новое") && known.contains(&s.url))
-            && seen.insert(id(&s))
-            && urls.insert(s.url)
-    });
-    candidates.sort_by_cached_key(|t| {
-        let s = t.song().unwrap();
-        let tags = format!(
-            "{} {} {}",
-            t.genre.as_deref().unwrap_or_default(),
-            t.tag_list.as_deref().unwrap_or_default(),
-            t.title
-        )
-        .to_lowercase();
-        let mood = [
-            ("Бодрое", ["dance", "house", "techno", "rock"]),
-            ("Спокойное", ["chill", "slow", "acoustic", "soul"]),
-            ("Для фона", ["ambient", "lofi", "instrumental", "piano"]),
-        ]
-        .iter()
-        .any(|(m, words)| has(m) && words.iter().any(|w| tags.contains(w)));
-        (
-            db.penalties.get(&artist(&s)).copied().unwrap_or_default(),
-            !mood,
-            pool.genre
+    let preferred_genre = pool.genre.as_deref().map(normalize_genre);
+    // Resolve metadata once per candidate. Repeated URL parsing in the
+    // cooldown scan can otherwise stall the UI on single-artist stations.
+    let mut candidates: Vec<_> = candidates
+        .into_iter()
+        .filter_map(|t| {
+            let s = t.song()?;
+            let familiar = known.contains(&s.url);
+            let ru = t
+                .title
+                .chars()
+                .any(|c| ('А'..='я').contains(&c) || matches!(c, 'Ё' | 'ё'));
+            if has("RU") && !ru
+                || has("EN") && (ru || !t.title.chars().any(|c| c.is_ascii_alphabetic()))
+                || has("До 5 мин") && t.duration.is_none_or(|n| n > 300000)
+                || has("Без мата")
+                    && (t.explicit == Some(true) || t.title.to_lowercase().contains("explicit"))
+                || has("Новое") && familiar
+                || urls.contains(&s.url)
+                || !seen.insert(id(&s))
+            {
+                return None;
+            }
+            let name = artist(&s);
+            urls.insert(s.url);
+            let penalty = db.penalties.get(&name).copied().unwrap_or_default();
+            let other_genre = preferred_genre
                 .as_ref()
-                .is_some_and(|g| t.genre.as_ref() != Some(g)),
-        )
-    });
+                .is_some_and(|g| t.genre.as_ref().is_none_or(|x| normalize_genre(x) != *g));
+            let mood = wave && {
+                let tags = format!(
+                    "{} {} {}",
+                    t.genre.as_deref().unwrap_or_default(),
+                    t.tag_list.as_deref().unwrap_or_default(),
+                    t.title
+                )
+                .to_lowercase();
+                [
+                    ("Бодрое", ["dance", "house", "techno", "rock"]),
+                    ("Спокойное", ["chill", "slow", "acoustic", "soul"]),
+                    ("Для фона", ["ambient", "lofi", "instrumental", "piano"]),
+                ]
+                .iter()
+                .any(|(m, words)| has(m) && words.iter().any(|w| tags.contains(w)))
+            };
+            Some((t, name, familiar, (penalty, !mood, other_genre)))
+        })
+        .collect();
+    candidates.sort_by_key(|(_, _, _, rank)| *rank);
     let mut result = vec![];
     while result.len() < limit {
-        let eligible = |t: &Track| {
-            let a = artist(&t.song().unwrap());
-            a.is_empty() || !recent.contains(&a)
-        };
-        let pos = if has("Любимое+новое") {
-            candidates.iter().position(|t| {
-                eligible(t)
-                    && known.contains(&t.song().unwrap().url) == result.len().is_multiple_of(3)
+        let eligible = |name: &String| name.is_empty() || !recent.contains(name);
+        let pos = has("Любимое+новое")
+            .then(|| {
+                candidates.iter().position(|(_, name, familiar, _)| {
+                    eligible(name) && *familiar == (queue.len() + result.len()).is_multiple_of(3)
+                })
             })
-        } else {
-            None
-        };
-        let Some(i) = pos.or_else(|| candidates.iter().position(eligible)) else {
+            .flatten();
+        let Some(i) = pos.or_else(|| candidates.iter().position(|(_, name, _, _)| eligible(name)))
+        else {
             break;
         };
-        let mut t = candidates.remove(i);
+        let (mut t, name, _, _) = candidates.remove(i);
         clean(&mut t);
-        recent.push_front(artist(&t.song().unwrap()));
+        recent.push_front(name);
         recent.truncate(3);
         result.push(t);
     }
     result
 }
+fn normalize_genre(genre: &str) -> String {
+    genre.trim().trim_start_matches('#').trim().to_lowercase()
+}
+
+// Each Daily Mix uses a different cluster. Variants like "House" and
+// "#HOUSE" must not consume two of the three slots.
+fn genre_groups(tracks: &[Track]) -> Vec<String> {
+    let mut counts = HashMap::new();
+    let mut seen = HashSet::new();
+    for t in tracks {
+        if let (Some(genre), Some(song)) = (&t.genre, t.song()) {
+            let key = normalize_genre(genre);
+            if !key.is_empty() && seen.insert(id(&song)) {
+                let display = genre.trim().trim_start_matches('#').trim();
+                let (n, name) = counts.entry(key).or_insert((0usize, display));
+                *n += 1;
+                if display < *name {
+                    *name = display;
+                }
+            }
+        }
+    }
+    let mut groups: Vec<_> = counts.into_iter().collect();
+    groups.sort_by_key(|(key, (n, _))| (std::cmp::Reverse(*n), key.clone()));
+    groups
+        .into_iter()
+        .map(|(_, (_, name))| name.to_owned())
+        .collect()
+}
+
+// The same exclusions apply after broadening a station and on every refill.
+// The title keys are the existing on-disk keys, independent of the UI theme.
+fn candidates_for(key: &str, tracks: &mut Vec<Track>, known: &HashSet<Url>) {
+    if key == "Открытия недели" {
+        tracks.retain(|t| t.song().is_some_and(|s| !known.contains(&s.url)));
+    } else if let Some(seed) = key.strip_prefix("radio:") {
+        tracks.retain(|t| t.song().is_some_and(|s| s.url.as_str() != seed));
+    } else if key == "Новинки для тебя" {
+        tracks.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    }
+}
+
 fn prepare(m: &Mix, session: Arc<Mutex<Option<Session>>>) -> Result<(Pool, Vec<Track>), String> {
     let mut p = Pool {
         updated_at: now(),
         ..Default::default()
     };
-    let mut tracks = if let Kind::Blend(uid) = m.kind {
+    let mut tracks = if let Kind::System(urn, fallback) = &m.kind {
+        let mut guard = session.lock().map_err(|_| "Ошибка сеанса")?;
+        let api = guard.as_mut().ok_or("Войди через SoundCloud")?;
+        match api.system_playlist(urn) {
+            Ok(list) => {
+                if !list.title.trim().is_empty() {
+                    p.title = Some(list.title);
+                }
+                list.tracks
+            }
+            Err(_) if !fallback.is_empty() => fallback.clone(),
+            Err(e) => return Err(e),
+        }
+    } else if let Kind::Blend(uid) = m.kind {
         let mut guard = session.lock().map_err(|_| "Ошибка сеанса")?;
         let api = guard.as_mut().ok_or("Нужен вход")?;
         if api.profile().and_then(|u| u.id()) == Some(uid) {
@@ -371,23 +438,15 @@ fn prepare(m: &Mix, session: Arc<Mutex<Option<Session>>>) -> Result<(Pool, Vec<T
     } else {
         m.load(session.clone())?
     };
-    if let Kind::Genre(i) = m.kind {
-        let mut counts = HashMap::new();
-        for t in &tracks {
-            if let Some(g) = &t.genre
-                && !g.is_empty()
-            {
-                *counts.entry(g.clone()).or_insert(0usize) += 1
-            }
-        }
-        let mut groups: Vec<_> = counts.into_iter().collect();
-        groups.sort_by_key(|(g, n)| (std::cmp::Reverse(*n), g.clone()));
-        p.genre = groups.get(i).map(|(g, _)| g.clone());
-    }
-    if matches!(m.kind, Kind::Fresh) {
-        tracks.sort_by(|a, b| b.created_at.cmp(&a.created_at))
-    }
-    if tracks.len() < 30 && !matches!(m.kind, Kind::Replay | Kind::Blend(_)) {
+    if tracks
+        .iter()
+        .filter_map(Track::song)
+        .map(|s| id(&s))
+        .collect::<HashSet<_>>()
+        .len()
+        < 30
+        && !matches!(m.kind, Kind::Replay | Kind::Blend(_))
+    {
         let seeds: Vec<_> = tracks
             .iter()
             .rev()
@@ -405,6 +464,9 @@ fn prepare(m: &Mix, session: Arc<Mutex<Option<Session>>>) -> Result<(Pool, Vec<T
                 break;
             }
         }
+    }
+    if let Kind::Genre(i) = m.kind {
+        p.genre = genre_groups(&tracks).into_iter().nth(i);
     }
     Ok((p, tracks))
 }
@@ -525,7 +587,7 @@ impl App {
         let Some(urn) = s.urn.clone() else { return };
         let cached = self.store.db.borrow().pools.get(&key).cloned();
         if let Some(p) = cached {
-            self.pool_rows(pane, &key, &p, false);
+            self.pool_rows(pane, self.order_for(&key, &p), &p, false);
             return;
         }
         let epoch = self.store.epoch.get();
@@ -562,7 +624,7 @@ impl App {
                     .or_insert(p)
                     .clone();
                 app.store.save();
-                app.pool_rows(pane, &key, &p, false)
+                app.pool_rows(pane, app.order_for(&key, &p), &p, false)
             },
         );
     }
@@ -592,12 +654,7 @@ impl App {
         let cached = self.store.db.borrow().pools.get(&key).cloned();
         if !force
             && let Some(p) = &cached
-            && (m.valid(p, now())
-                || self
-                    .player
-                    .queue()
-                    .and_then(|(q, _)| self.store.source(&q))
-                    .is_some_and(|(k, _)| k == key))
+            && (m.valid(p, now()) || self.current_mix(&key, p.updated_at).is_some())
         {
             self.render_mix(m, p, play);
             return;
@@ -626,6 +683,19 @@ impl App {
                         let offset = glib::random_int_range(1, tracks.len() as i32) as usize;
                         tracks.rotate_left(offset)
                     }
+                    if key == "Моя волна"
+                        && app
+                            .store
+                            .db
+                            .borrow()
+                            .preferences
+                            .iter()
+                            .any(|s| s == "Любимое+новое")
+                        && let Some(likes) = app.account.borrow().pages.get(account::LIKES)
+                    {
+                        tracks.extend(likes.tracks.clone());
+                    }
+                    candidates_for(&key, &mut tracks, &m.known);
                     p.tracks = select(
                         tracks,
                         &[],
@@ -639,7 +709,7 @@ impl App {
                         return Err("Нет подходящих треков".into());
                     }
                     if let Some(old) = &cached {
-                        p.updated_at = p.updated_at.max(old.updated_at + 1)
+                        p.updated_at = p.updated_at.max(old.updated_at.saturating_add(1))
                     }
                     app.store.db.borrow_mut().pools.insert(key, p.clone());
                     app.store.save();
@@ -662,10 +732,52 @@ impl App {
             }
         });
     }
-    fn render_mix(self: &Rc<Self>, m: Mix, p: &Pool, play: bool) {
-        let key = m.key();
-        let songs = Rc::new(p.tracks.iter().filter_map(Track::song).collect::<Vec<_>>());
+    pub(super) fn current_mix(&self, key: &str, version: u64) -> Option<Rc<Vec<Song>>> {
+        let (order, _) = self.player.queue()?;
+        let (source, updated) = self.store.source(&order)?;
+        (source == key && updated == version).then_some(order)
+    }
 
+    pub(super) fn play_order(&self, order: Rc<Vec<Song>>) {
+        if self
+            .player
+            .queue()
+            .is_some_and(|(q, _)| Rc::ptr_eq(&q, &order))
+            && self.player.song().is_some()
+        {
+            if !self.player.is_playing() {
+                self.player.toggle_playback();
+            }
+        } else if !order.is_empty() {
+            self.player.start_queue((order, 0));
+        }
+    }
+
+    pub(super) fn local_order(&self, title: &str, songs: Vec<Song>) -> Rc<Vec<Song>> {
+        let key = format!("local:{title}");
+        let version = self.store.db.borrow().local.get(&key).map(|p| p.updated_at);
+        if let Some(active) = version.and_then(|v| self.current_mix(&key, v)) {
+            return active;
+        }
+        self.store
+            .local(title, songs, &self.local_songs.borrow(), false)
+            .0
+    }
+
+    fn order_for(&self, key: &str, p: &Pool) -> Rc<Vec<Song>> {
+        self.current_mix(key, p.updated_at).unwrap_or_else(|| {
+            let songs = Rc::new(p.tracks.iter().filter_map(Track::song).collect::<Vec<_>>());
+            self.store.bind(&songs, key.into(), p.updated_at);
+            songs
+        })
+    }
+
+    fn render_mix(self: &Rc<Self>, mut m: Mix, p: &Pool, play: bool) {
+        let key = m.key();
+        if let Some(title) = &p.title {
+            m.title = title.clone();
+        }
+        let songs = self.order_for(&key, p);
         let subtitle = p
             .overlap
             .map(|n| format!("{n}% совпадения исполнителей"))
@@ -766,29 +878,29 @@ impl App {
             self.results.append(&chips);
             self.results.append(&label("Настройки применятся при догрузке или обновлении. Язык и явный контент определяются по метаданным.","subtitle"));
         }
-        self.pool_rows(&self.results, &key, p, play);
+        self.pool_rows(&self.results, songs, p, play);
     }
-    fn pool_rows(self: &Rc<Self>, body: &gtk::Box, key: &str, p: &Pool, play: bool) {
-        let tracks: Vec<_> = p
+    fn pool_rows(self: &Rc<Self>, body: &gtk::Box, songs: Rc<Vec<Song>>, p: &Pool, play: bool) {
+        // The persisted pool is a sliding window. An active queue may contain
+        // earlier tracks, drag-and-drop edits, and a freshly appended tail.
+        let tracks: HashMap<_, _> = p
             .tracks
             .iter()
-            .filter(|t| t.song().is_some())
-            .cloned()
+            .filter_map(|t| t.song().map(|s| (s.url, t.clone())))
             .collect();
-        let songs = Rc::new(tracks.iter().filter_map(Track::song).collect::<Vec<_>>());
-        self.store.bind(&songs, key.into(), p.updated_at);
         let order = songs.clone();
         self.rows(body, songs.len(), 0, move |app, i| {
+            let t = tracks.get(&order[i].url);
             app.track_row(
                 order[i].clone(),
-                tracks[i].duration,
+                t.and_then(|t| t.duration),
                 Some((order.clone(), i)),
-                Some(&tracks[i]),
+                t,
                 false,
             )
         });
-        if play && !songs.is_empty() {
-            self.player.start_queue((songs, 0))
+        if play {
+            self.play_order(songs)
         }
     }
     pub fn less(&self, s: &Song) {
@@ -796,7 +908,10 @@ impl App {
         if a.is_empty() {
             return;
         }
-        *self.store.db.borrow_mut().penalties.entry(a).or_default() += 1;
+        let mut db = self.store.db.borrow_mut();
+        let penalty = db.penalties.entry(a).or_default();
+        *penalty = penalty.saturating_add(1);
+        drop(db);
         self.store.save();
     }
     pub fn mix_step(self: &Rc<Self>) {
@@ -863,16 +978,22 @@ impl App {
                 self.store.save();
             }
         }
-        if q.len().saturating_sub(i + 1) > 5 || !self.store.loading.borrow_mut().insert(key.clone())
-        {
+        if q.len().saturating_sub(i + 1) > 5 {
             return;
         }
-        let seeds: Vec<_> = q
-            .iter()
-            .rev()
-            .filter_map(|s| s.urn.clone())
-            .take(3)
-            .collect();
+        let binding = (key.clone(), version);
+        if !self.store.loading.borrow_mut().insert(binding.clone()) {
+            return;
+        }
+        // If a sparse response needs a retry, choose earlier seeds as the
+        // cursor advances rather than fetching the same three stations.
+        let skip = 5usize.saturating_sub(q.len().saturating_sub(i + 1));
+        let mut seeds: Vec<_> = q.iter().rev().filter_map(|s| s.urn.clone()).collect();
+        if !seeds.is_empty() {
+            let offset = skip % seeds.len();
+            seeds.rotate_left(offset);
+            seeds.truncate(3);
+        }
         let session = self.session.clone();
         let app = self.clone();
         let epoch = self.store.epoch.get();
@@ -893,7 +1014,7 @@ impl App {
             if epoch != app.store.epoch.get() {
                 return;
             }
-            app.store.loading.borrow_mut().remove(&key);
+            app.store.loading.borrow_mut().remove(&binding);
             let Ok(candidates) = result else { return };
             let Some((current, index)) = app.player.queue() else {
                 return;
@@ -918,10 +1039,13 @@ impl App {
                     .flatten()
                     .filter_map(|s| public_link(s)),
             );
-            if let Some(likes) = app.account.borrow().pages.get(account::LIKES) {
-                known.extend(likes.tracks.iter().filter_map(Track::song).map(|s| s.url))
+            for section in [account::LIKES, account::RECENT] {
+                if let Some(page) = app.account.borrow().pages.get(section) {
+                    known.extend(page.tracks.iter().filter_map(Track::song).map(|s| s.url))
+                }
             }
             let mut candidates = candidates;
+            candidates_for(&key, &mut candidates, &known);
             if key == "Моя волна"
                 && app
                     .store

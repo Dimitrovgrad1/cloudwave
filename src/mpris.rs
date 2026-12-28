@@ -95,7 +95,9 @@ fn property(p: &Player, name: &str) -> Variant {
         "Position" => micros(p.seek.value()).to_variant(),
         "Volume" => (p.volume.value() / 100.).to_variant(),
         "Shuffle" => p.shuffle.is_active().to_variant(),
-        "Rate" | "MinimumRate" | "MaximumRate" => 1.0_f64.to_variant(),
+        "Rate" => p.prefs.borrow().rate().to_variant(),
+        "MinimumRate" => 0.5_f64.to_variant(),
+        "MaximumRate" => 2.0_f64.to_variant(),
         "CanPlay" => p.toggle.is_sensitive().to_variant(),
         "CanPause" => p.loaded.get().to_variant(),
         "CanSeek" => p.seek.is_sensitive().to_variant(),
@@ -185,7 +187,21 @@ pub fn register(p: &Rc<Player>, bus: &gio::DBusConnection) -> Result<(), glib::E
                     set.shuffle.set_active(v);
                     true
                 }),
-                "Rate" => v.get::<f64>() == Some(1.0),
+                "Rate" => v
+                    .get::<f64>()
+                    .filter(|v| (0.5..=2.).contains(v))
+                    .is_some_and(|rate| {
+                        set.configure(|s| {
+                            let base = rate / s.effect_rate();
+                            if (0.5..=2.).contains(&base) {
+                                s.speed = base
+                            } else {
+                                s.effect = 0;
+                                s.speed = rate
+                            }
+                        });
+                        true
+                    }),
                 _ => false,
             })
             .build()?;
@@ -226,6 +242,7 @@ pub fn register(p: &Rc<Player>, bus: &gio::DBusConnection) -> Result<(), glib::E
             "Metadata",
             "Volume",
             "Shuffle",
+            "Rate",
             "CanGoNext",
             "CanGoPrevious",
             "CanPlay",

@@ -1,5 +1,44 @@
 use super::*;
 
+fn parts(e: &Entry) -> (&str, &str) {
+    if !e.title.is_empty() {
+        (e.artist.as_str(), e.title.as_str())
+    } else {
+        e.query
+            .split_once(" — ")
+            .or_else(|| e.query.split_once(" - "))
+            .or_else(|| e.query.split_once(" – "))
+            .unwrap_or(("", &e.query))
+    }
+}
+
+fn export_text(list: &List, extension: &str) -> String {
+    match extension {
+        "json" => {
+            let entries=list.items.iter().map(|e|{
+                let (artist,title)=parts(e);
+                serde_json::json!({"artist":artist,"title":title,"duration":e.seconds,"genre":e.genre})
+            }).collect::<Vec<_>>();
+            serde_json::json!({"playlists":[{"name":list.name,"tracks":entries}]}).to_string()
+        }
+        "txt" => list
+            .items
+            .iter()
+            .map(|e| {
+                let (artist, title) = parts(e);
+                let line = if artist.is_empty() {
+                    title.to_owned()
+                } else {
+                    format!("{artist} — {title}")
+                };
+                line.replace(['\r', '\n'], " ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => csv(list),
+    }
+}
+
 fn csv(list: &List) -> String {
     fn field(s: &str) -> String {
         let prefix = if s.trim_start().starts_with(['=', '+', '-', '@']) {
@@ -14,14 +53,7 @@ fn csv(list: &List) -> String {
     }
     let mut out = "Artist,Title,Duration,Genre\r\n".to_string();
     for e in &list.items {
-        let (artist, title) = if !e.title.is_empty() {
-            (e.artist.as_str(), e.title.as_str())
-        } else {
-            e.query
-                .split_once(" — ")
-                .or_else(|| e.query.split_once(" - "))
-                .unwrap_or(("", &e.query))
-        };
+        let (artist, title) = parts(e);
         out.push_str(&format!(
             "{},{},{},{}\r\n",
             field(artist),
@@ -41,7 +73,22 @@ impl App {
         status: &gtk::Label,
         run: &gtk::Button,
     ) {
-        let export = glyph_button("document-save-symbolic", "Экспорт списка в CSV", "bare");
+        let export = gtk::MenuButton::builder()
+            .icon_name("document-save-symbolic")
+            .tooltip_text("Экспорт списка для переноса в другой сервис")
+            .build();
+        let popup = gtk::Popover::new();
+        let formats = column(5);
+        popup.set_child(Some(&formats));
+        export.set_popover(Some(&popup));
+        formats.append(&label("Перенос плейлиста", "section-title"));
+        let hint = label(
+            "ВК, Spotify, Яндекс Музыка · Только метаданные. Импортируй список через доступный в сервисе инструмент переноса.",
+            "subtitle",
+        );
+        hint.set_wrap(true);
+        hint.set_max_width_chars(36);
+        formats.append(&hint);
         let upload = glyph_button(
             "folder-upload-symbolic",
             "Создать приватный плейлист SoundCloud из найденных треков",
@@ -49,41 +96,52 @@ impl App {
         );
         header.append(&export);
         header.append(&upload);
-        export.connect_clicked(glib::clone!(
-            #[weak(rename_to=app)]
-            self,
-            #[strong]
-            data,
-            #[weak]
-            status,
-            move |_| {
-                let Some(win) = app.window.upgrade() else {
-                    return;
-                };
-                let text = csv(&data.borrow());
-                glib::spawn_future_local(async move {
-                    let dialog = gtk::FileDialog::builder()
-                        .initial_name("CloudWave.csv")
-                        .build();
-                    let Ok(file) = dialog.save_future(Some(&win)).await else {
+        for (extension, caption) in [
+            ("csv", "CSV · исполнитель, трек, время, жанр"),
+            ("txt", "TXT · исполнитель — трек"),
+            ("json", "JSON · плейлист с тегами"),
+        ] {
+            let choice = gtk::Button::with_label(caption);
+            formats.append(&choice);
+            choice.connect_clicked(glib::clone!(
+                #[weak]
+                popup,
+                #[weak(rename_to=app)]
+                self,
+                #[strong]
+                data,
+                #[weak]
+                status,
+                move |_| {
+                    let Some(win) = app.window.upgrade() else {
                         return;
                     };
-                    let saved = file
-                        .replace_contents_future(
-                            text.into_bytes(),
-                            None,
-                            false,
-                            gio::FileCreateFlags::PRIVATE,
-                        )
-                        .await;
-                    status.set_label(if saved.is_ok() {
-                        "Список сохранён."
-                    } else {
-                        "Ошибка записи CSV."
+                    popup.popdown();
+                    let text = export_text(&data.borrow(), extension);
+                    glib::spawn_future_local(async move {
+                        let dialog = gtk::FileDialog::builder()
+                            .initial_name(format!("CloudWave.{extension}"))
+                            .build();
+                        let Ok(file) = dialog.save_future(Some(&win)).await else {
+                            return;
+                        };
+                        let saved = file
+                            .replace_contents_future(
+                                text.into_bytes(),
+                                None,
+                                false,
+                                gio::FileCreateFlags::PRIVATE,
+                            )
+                            .await;
+                        status.set_label(if saved.is_ok() {
+                            "Список сохранён."
+                        } else {
+                            "Ошибка записи плейлиста."
+                        });
                     });
-                });
-            }
-        ));
+                }
+            ));
+        }
         upload.connect_clicked(glib::clone!(
             #[weak(rename_to=app)]
             self,
@@ -175,4 +233,24 @@ fn export_preserves_order_and_omits_file_paths() {
     let text = csv(&list);
     assert_eq!(parse(&text)[0].query, "A Song");
     assert_eq!(parse(&text)[1].query, "B Other");
+}
+
+#[test]
+fn export_round_trip_does_not_transfer_private_fields() {
+    let mut list = List {
+        name: "A".into(),
+        items: parse("Artist,Title,Duration,Genre\r\nB,C,100,Rock\r\nB,C,110,Hip-Hop"),
+    };
+    list.items[0].link = Some("file:///private/abc.flac".into());
+    list.items[0].art = Some("https://i1.sndcdn.com/art.jpg?private=1".into());
+    for format in ["txt", "json", "csv"] {
+        let text = export_text(&list, format);
+        assert!(!text.contains("private"));
+        let imported = parse(&text);
+        assert_eq!(imported.len(), 2);
+        if format != "txt" {
+            assert_eq!(imported[1].seconds, Some(110));
+            assert_eq!(imported[0].genre.as_deref(), Some("Rock"));
+        }
+    }
 }

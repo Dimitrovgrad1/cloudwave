@@ -219,9 +219,12 @@ fn side_songs(
         ));
         r.append(&button);
         let plus = glyph_button("list-add-symbolic", "В очередь", "bare");
-        let player = app.player.clone();
         let song = s.clone();
-        plus.connect_clicked(move |_| player.enqueue(song.clone()));
+        plus.connect_clicked(glib::clone!(
+            #[weak]
+            app,
+            move |_| app.enqueue_song(song.clone())
+        ));
         r.append(&plus);
         group.append(&r);
     }
@@ -413,13 +416,16 @@ pub(super) fn populate(
         recent,
         page(RECENT).map(|_| RECENT),
     );
-    songs(
-        app,
-        &main,
-        "Новинки ленты",
-        tracks(FEED),
-        Some(more(app, "Лента", FEED)),
-    );
+    if let Some(feed) = page(FEED) {
+        let fresh = app.unheard(feed, page(RECENT));
+        songs(
+            app,
+            &main,
+            "Unheard Drops",
+            fresh.tracks.iter().filter_map(Track::song).collect(),
+            Some(more(app, "Лента", FEED)),
+        );
+    }
     songs(
         app,
         &main,
@@ -471,13 +477,10 @@ pub(super) fn populate(
     discover_genres(app, &main);
     let charts = column(8);
     heading(&charts, "view-list-symbolic", "Чарты", None);
-    for (name, kind) in [("Топ 50", "top"), ("New & Hot", "new")] {
-        let b =
-            app.external(&Url::parse(&format!("https://soundcloud.com/charts/{kind}")).unwrap());
-        b.set_label(name);
-        b.set_halign(gtk::Align::Start);
-        charts.append(&b);
-    }
+    let buttons = original::charts(app);
+    buttons.set_orientation(gtk::Orientation::Vertical);
+    buttons.set_halign(gtk::Align::Start);
+    charts.append(&buttons);
     side.append(&charts);
     links(app, side);
     app.mix_inputs(&main);

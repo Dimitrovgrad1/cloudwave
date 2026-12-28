@@ -958,7 +958,12 @@ impl Player {
         self.seek.set_value(0.);
         self.seek.set_sensitive(false);
         self.loaded.set(false);
-        self.start_at.set(0.);
+        self.start_at
+            .set(if self.prefs.borrow().resume && already_selected {
+                crate::stats::position(self, &song)
+            } else {
+                0.
+            });
         self.cover.set_paintable(
             crate::home::picture(include_bytes!("art/chrome1.png"), 50)
                 .paintable()

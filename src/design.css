@@ -28,3 +28,12 @@
 .cloudwave.palette:not(.soundcloud) .toolbar button.nav-button.current:hover {background:var(--cw-accent);color:#101010;}
 .cloudwave.palette:not(.soundcloud) .toolbar button.nav-button.current label {color:#101010;}
 .cloudwave.soundcloud .track-top .song-heading, .cloudwave.soundcloud .track-top .artist {background:rgba(0,0,0,.85);color:white;padding:5px 8px;}
+.cloudwave.palette:not(.soundcloud) popover > contents, .cloudwave.palette:not(.soundcloud) .eq, .cloudwave.palette:not(.soundcloud) textview, .cloudwave.palette:not(.soundcloud) textview text {color:var(--cw-fg);background:var(--cw-surface);}
+.cloudwave.palette:not(.soundcloud) entry {caret-color:var(--cw-fg);}
+.cloudwave.palette:not(.soundcloud) entry placeholder {color:alpha(var(--cw-fg),0.7);}
+.cloudwave.palette:not(.soundcloud) .eq .subtitle {color:alpha(var(--cw-fg),0.78);}
+.cloudwave.palette:not(.soundcloud) .eq scale slider {background:var(--cw-accent);}
+.cloudwave.palette:not(.soundcloud) button:focus-visible, .cloudwave.palette:not(.soundcloud) entry:focus-within {outline-color:var(--cw-accent);border-color:var(--cw-accent);}
+.cloudwave.palette:not(.soundcloud) .track:hover {background:alpha(var(--cw-accent),0.12);}
+.cloudwave.palette:not(.soundcloud) .profile-banner label {color:white;}
+.cloudwave.palette:not(.soundcloud) .profile-banner button label {color:inherit;}

@@ -3,15 +3,41 @@ use super::*;
 mod vk_import;
 
 fn seconds(raw: &str) -> Option<u64> {
-    let val = raw.trim().trim_start_matches("PT").trim_end_matches('S');
-    if let Some((m, s)) = val.split_once([':', 'M']) {
-        let s = s.parse::<u64>().ok()?;
-        if s >= 60 {
+    let val = raw.trim();
+    if let Some(iso) = val.strip_prefix("PT") {
+        let (h, rest) = iso.split_once('H').unwrap_or(("0", iso));
+        let (m, s) = rest.split_once('M').unwrap_or(("0", rest));
+        let s = if s.is_empty() {
+            "0"
+        } else {
+            s.strip_suffix('S')?
+        };
+        return seconds(&format!("{h}:{m}:{s}"));
+    }
+    let mut total = 0u64;
+    let mut parts = val.split(':').peekable();
+    for i in 0..3 {
+        let part = parts.next()?;
+        let n = if parts.peek().is_none() {
+            let (n, fraction) = part.split_once('.').unwrap_or((part, ""));
+            if !fraction.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            n
+        } else {
+            part
+        }
+        .parse::<u64>()
+        .ok()?;
+        if i > 0 && n >= 60 {
             return None;
         }
-        return m.parse::<u64>().ok()?.checked_mul(60)?.checked_add(s);
+        total = total.checked_mul(60)?.checked_add(n)?;
+        if parts.peek().is_none() {
+            return Some(total);
+        }
     }
-    val.parse().ok()
+    None
 }
 
 use serde::{Deserialize, Serialize};
@@ -67,6 +93,18 @@ impl Entry {
             title: String::new(),
         }
     }
+    fn from_parts(artist: &str, title: &str) -> Self {
+        let mut e = Self::new(&format!("{} {}", artist.trim(), title.trim()));
+        e.artist = artist.trim().to_owned();
+        e.title = title.trim().to_owned();
+        e
+    }
+    fn valid(&self) -> bool {
+        !self.query.is_empty()
+            && self.query.chars().count() <= 350
+            && !self.query.contains("://")
+            && !self.query.contains('\0')
+    }
     fn needs_match(&self) -> bool {
         !self.manual
             && (self.link.is_none()
@@ -104,6 +142,42 @@ impl Entry {
         });
     }
 }
+impl Entry {
+    fn matched(&mut self, track: Track) {
+        let Some(song) = track.song() else {
+            self.missed = true;
+            return;
+        };
+        let local = self
+            .link
+            .as_deref()
+            .and_then(local_file)
+            .map(|u| u.to_string());
+        self.choose(&song);
+        // Keep playback offline even if we found a matching SoundCloud track.
+        if let Some(local) = local {
+            self.link = Some(local);
+        }
+        if let Some(genre) = track.genre.filter(|s| !s.trim().is_empty()) {
+            self.genre = Some(genre);
+        }
+        self.seconds = self.seconds.or(track.duration.map(|ms| ms / 1000));
+    }
+}
+
+impl List {
+    fn batch(&self) -> Vec<usize> {
+        // Persisted misses are checkpoints. Resume unfinished work first.
+        // Only a separate retry action searches already examined misses.
+        let retry = self.items.iter().all(|e| !e.needs_match() || e.missed);
+        self.items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, e)| (e.needs_match() && (retry || !e.missed)).then_some(index))
+            .collect()
+    }
+}
+
 pub(super) fn local_file(link: &str) -> Option<Url> {
     let url = Url::parse(link).ok()?;
     if url.scheme() != "file"
@@ -147,52 +221,19 @@ fn csv_fields(raw: &str, separator: char) -> Vec<String> {
 fn parse(input: &str) -> Vec<Entry> {
     let text = input.trim_start_matches('\u{feff}').trim();
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
-        let rows = value
-            .pointer("/response/items")
-            .or_else(|| value.get("items"))
-            .or_else(|| value.get("tracks"))
-            .unwrap_or(&value);
-        return rows
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| {
-                let v = v.get("track").unwrap_or(v);
-                let title = v
-                    .get("title")
-                    .or_else(|| v.get("name"))
-                    .or_else(|| v.get("trackName"))?
-                    .as_str()?
-                    .trim();
-                let artist = v["artist"]
-                    .as_str()
-                    .or_else(|| v["artistName"].as_str())
-                    .or_else(|| v["artists"][0]["name"].as_str())
-                    .or_else(|| v["user"]["username"].as_str())
-                    .unwrap_or_default();
-                if title.is_empty() {
-                    return None;
-                }
-                let mut e = Entry::new(&format!("{artist} {title}"));
-                e.title = title.into();
-                e.artist = artist.into();
-                e.seconds = v["duration_ms"]
-                    .as_u64()
-                    .or_else(|| v["durationMs"].as_u64())
-                    .map(|ms| ms / 1000)
-                    .or_else(|| {
-                        v["duration"]
-                            .as_u64()
-                            .map(|n| if n > 86400 { n / 1000 } else { n })
-                    });
-                Some(e)
-            })
-            .collect();
+        return vk_import::files::parse_json(&value);
+    }
+    if text.starts_with('<') || text.contains("data-audio=") {
+        return vk_import::metadata(text);
+    }
+    if text.starts_with('{') || text.starts_with("[{") {
+        return vec![];
     }
     let is_m3u = text.starts_with("#EXTM3U");
     let mut result = vec![];
     let mut pending = Vec::new();
     let mut duration_col = None;
+    let mut genre_col = None;
     let mut csv: Option<(usize, usize, char)> = None;
     let lines: Vec<_> = text
         .lines()
@@ -212,12 +253,19 @@ fn parse(input: &str) -> Vec<Entry> {
         if let Some(line) = raw.strip_prefix("#EXTINF:") {
             if let Some((sec, q)) = line.split_once(',') {
                 let mut e = Entry::new(q);
+                if let Some((a, t)) = q.split_once(" - ").or_else(|| q.split_once(" — ")) {
+                    e.artist = a.into();
+                    e.title = t.into();
+                }
                 e.seconds = seconds(sec);
                 result.push(e);
             }
             continue;
         }
-        if is_m3u || raw.starts_with('#') || raw.contains("://") || raw.starts_with("vk.com/") {
+        if is_m3u
+            || raw.starts_with('#')
+            || (csv.is_none() && (raw.contains("://") || raw.starts_with("vk.com/")))
+        {
             continue;
         }
         if time(raw) {
@@ -259,12 +307,20 @@ fn parse(input: &str) -> Vec<Entry> {
                     )
                 }),
             ) {
+                genre_col = names
+                    .iter()
+                    .position(|k| matches!(k.as_str(), "genre" | "genres" | "жанр" | "жанры"));
                 duration_col = names
                     .iter()
                     .position(|k| {
                         matches!(
                             k.as_str(),
-                            "duration" | "duration (ms)" | "длительность" | "duration_ms"
+                            "duration"
+                                | "duration (ms)"
+                                | "длительность"
+                                | "duration_ms"
+                                | "duration (s)"
+                                | "durationms"
                         )
                     })
                     .map(|i| (i, names[i].contains("ms")));
@@ -275,9 +331,11 @@ fn parse(input: &str) -> Vec<Entry> {
                 if let (Some(artist), Some(title)) = (cols.get(a), cols.get(t))
                     && !title.is_empty()
                 {
-                    let mut e = Entry::new(&format!("{artist} {title}"));
-                    e.title = title.clone();
-                    e.artist = artist.clone();
+                    let mut e = Entry::from_parts(artist, title);
+                    e.genre = genre_col
+                        .and_then(|i| cols.get(i))
+                        .filter(|s| !s.is_empty())
+                        .cloned();
                     e.seconds = duration_col.and_then(|(i, ms)| {
                         seconds(cols.get(i)?).map(|d| if ms { d / 1000 } else { d })
                     });
@@ -286,7 +344,9 @@ fn parse(input: &str) -> Vec<Entry> {
                 continue;
             }
             if sep != ',' && cols.len() >= 2 {
-                result.push(Entry::new(&format!("{} {}", cols[0], cols[1])));
+                let mut entry = Entry::from_parts(&cols[0], &cols[1]);
+                entry.seconds = cols.get(2).and_then(|v| seconds(v));
+                result.push(entry);
                 continue;
             }
         }
@@ -296,7 +356,7 @@ fn parse(input: &str) -> Vec<Entry> {
         }
         result.push(Entry::new(line));
     }
-    result.retain(|e| !e.query.is_empty() && e.query.chars().count() <= 350);
+    result.retain(Entry::valid);
     result
 }
 fn save(path: &Path, list: &List) -> Result<(), String> {
@@ -439,9 +499,9 @@ impl App {
         });
     }
     pub fn import_vk(self: &Rc<Self>) {
-        self.detail_page("Импорт из ВК");
+        self.detail_page("Импорт плейлистов");
         self.details.append(&label("Импорт плейлиста", "heading"));
-        self.details.append(&label("Вставь публичную ссылку на ВК, SoundCloud, Spotify или Яндекс Музыку, список «Исполнитель — Трек» либо открой TXT, CSV, M3U или JSON. Для веб-страниц доступны только опубликованные названия.","subtitle"));
+        self.details.append(&label("ВК, SoundCloud, Spotify, Яндекс Музыка · Вставь публичную ссылку или список «Исполнитель — Трек». Поддерживаются JSON, CSV, TXT, M3U и сохранённые HTML-страницы. Для личных плейлистов войди на сайте ВК и открой свой экспорт. Не вставляй данные входа.","subtitle"));
         let name = gtk::Entry::builder()
             .text("Из ВК")
             .placeholder_text("Название плейлиста")
@@ -469,6 +529,15 @@ impl App {
         let file = gtk::Button::with_label("Открыть файл");
         let add = gtk::Button::with_label("Сохранить в медиатеку");
         add.add_css_class("accent");
+        let vk = gtk::Button::with_label("Моя музыка ВК ↗");
+        vk.connect_clicked(glib::clone!(
+            #[weak]
+            status,
+            move |_| {
+                open_url(&Url::parse("https://vk.com/music").unwrap(), &status);
+            }
+        ));
+        actions.append(&vk);
         actions.append(&file);
         actions.append(&add);
         self.details.append(&actions);
@@ -508,9 +577,20 @@ impl App {
                         return;
                     };
                     let Some(path) = f.path() else { return };
-                    match gio::spawn_blocking(move || read_text(path)).await {
-                        Ok(Ok(s)) => {
-                            let lists = vk_import::archive(&s);
+                    let title = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Плейлист")
+                        .to_owned();
+                    match gio::spawn_blocking(move || {
+                        let text = read_text(path)?;
+                        let lists = vk_import::archive(&text);
+                        Ok::<_, String>((text, lists))
+                    })
+                    .await
+                    {
+                        Ok(Ok((s, lists))) => {
+                            name.set_text(&title);
                             picker.set_visible(!lists.is_empty());
                             if let Some((title, text)) = lists.first() {
                                 input.buffer().set_text(text);
@@ -540,6 +620,10 @@ impl App {
                 let text = buf.text(&buf.start_iter(), &buf.end_iter(), false);
                 if text.len() > 2_000_000 {
                     status.set_label("Список больше 2 МБ.");
+                    return;
+                }
+                if text.to_ascii_lowercase().contains("remixsid=") {
+                    status.set_label("Удали данные входа. Для импорта достаточно списка названий.");
                     return;
                 }
                 if text.trim().starts_with("https://") && text.trim().lines().count() == 1 {
@@ -596,20 +680,30 @@ impl App {
                     });
                     return;
                 }
-                let items = parse(&text);
-                if items.is_empty() {
-                    status.set_label("Вставь названия треков из плейлиста.");
-                    return;
-                }
-                let name = name.text();
-                let name = if name.trim().is_empty() {
-                    "Из ВК"
-                } else {
-                    name.trim()
-                };
-                app.save_list(List {
-                    name: name.into(),
-                    items,
+                let source = text.to_string();
+                let name = name.text().trim().to_owned();
+                let dir = app.list_dir();
+                let add = add_button.clone();
+                let status = status.clone();
+                status.set_label("Чтение списка…");
+                add.set_sensitive(false);
+                glib::spawn_future_local(async move {
+                    let result = gio::spawn_blocking(move || parse(&source)).await;
+                    add.set_sensitive(true);
+                    if app.list_dir() != dir || status.root().is_none() {
+                        return;
+                    }
+                    match result {
+                        Ok(items) if !items.is_empty() => app.save_list(List {
+                            name: if name.is_empty() {
+                                "Плейлист".into()
+                            } else {
+                                name
+                            },
+                            items,
+                        }),
+                        _ => status.set_label("Вставь названия треков или открой файл экспорта."),
+                    }
                 });
             }
         ));
@@ -627,6 +721,7 @@ impl App {
         run.add_css_class("accent");
         header.append(&run);
         let progress = gtk::ProgressBar::new();
+        progress.set_show_text(true);
         progress.set_visible(false);
         self.transfer_buttons(&header, &data, &status, &run);
         self.details.append(&header);
@@ -686,9 +781,11 @@ impl App {
                 let path = path.clone();
                 let status = status.clone();
                 glib::spawn_future_local(async move {
-                    let count = data.borrow().items.len();
+                    let batch = data.borrow().batch();
+                    let count = batch.len();
                     let mut problem = None;
-                    for i in 0..count {
+                    progress.set_text(Some(&format!("0 из {count}")));
+                    for (step, i) in batch.into_iter().enumerate() {
                         if !running.get()
                             || body.root().is_none()
                             || path.parent() != Some(&app.list_dir())
@@ -702,7 +799,7 @@ impl App {
                             }
                             list.items[i].clone()
                         };
-                        status.set_label(&format!("Поиск · {} из {count}", i + 1));
+                        status.set_label(&format!("Поиск · {}", q.query));
                         let session = app.session.clone();
                         let job = worker.spawn(vk_import::matching::find(session, q, owner));
                         current.replace(Some(job.abort_handle()));
@@ -711,28 +808,13 @@ impl App {
                         if !running.get() {
                             break;
                         }
-                        progress.set_fraction((i + 1) as f64 / count as f64);
+                        progress.set_fraction((step + 1) as f64 / count as f64);
+                        progress.set_text(Some(&format!("{} из {count}", step + 1)));
                         if body.root().is_none() || path.parent() != Some(&app.list_dir()) {
                             break;
                         }
                         match result {
-                            Ok(Ok(Some(track))) => {
-                                let mut list = data.borrow_mut();
-                                let entry = &mut list.items[i];
-                                let song = track.song().unwrap();
-                                if entry.link.is_none() {
-                                    entry.choose(&song);
-                                } else {
-                                    entry.art = song.artwork.map(|mut u| {
-                                        u.set_query(None);
-                                        u.to_string()
-                                    });
-                                    entry.urn = song.urn;
-                                }
-                                entry.genre = track.genre;
-                                entry.seconds =
-                                    entry.seconds.or(track.duration.map(|ms| ms / 1000));
-                            }
+                            Ok(Ok(Some(track))) => data.borrow_mut().items[i].matched(track),
                             Ok(Ok(None)) => data.borrow_mut().items[i].missed = true,
                             Ok(Err(e)) => {
                                 problem = Some(e);
@@ -743,7 +825,7 @@ impl App {
                                 break;
                             }
                         }
-                        if i % 10 == 9
+                        if (step == 0 || step % 10 == 9)
                             && let Err(e) = save(&path, &data.borrow())
                         {
                             problem = Some(e);
@@ -760,6 +842,7 @@ impl App {
                             problem = Some(e);
                         }
                         app.render_lists();
+                        app.schedule_home();
                         app.list_rows(&editor, 0);
                         if let Some(e) = problem {
                             status.set_label(&e);
@@ -796,6 +879,19 @@ impl App {
             list.items.len()
         ));
         run.set_visible(list.items.iter().any(Entry::needs_match));
+        run.set_label(if list.items.iter().all(|e| !e.needs_match() || e.missed) {
+            "Повторить поиск"
+        } else if list.items.iter().any(|e| e.missed || e.urn.is_some()) {
+            "Продолжить подбор"
+        } else if list
+            .items
+            .iter()
+            .any(|e| e.link.as_deref().and_then(local_file).is_some())
+        {
+            "Подобрать обложки и жанры"
+        } else {
+            "Найти в SoundCloud"
+        });
         let count = list.items.len();
         drop(list);
         let editor = editor.clone();
@@ -863,8 +959,10 @@ impl App {
             return Err("Порядок записей изменился.".into());
         }
         let seconds = e.seconds;
+        let genre = e.genre.clone();
         *e = Entry::new(&e.query);
         e.seconds = seconds;
+        e.genre = genre;
         e.manual = song.is_some();
         if let Some(song) = song {
             e.choose(song);
@@ -890,9 +988,7 @@ impl App {
             .default_height(win.height().clamp(420, 650) - 60)
             .build();
         dialog.add_css_class("cloudwave");
-        if win.has_css_class("light") {
-            dialog.add_css_class("light");
-        }
+        design::inherit(&win, &dialog);
         let content = page();
         dialog.set_child(Some(&content));
         let original = editor.data.borrow().items[i].clone();
@@ -1033,7 +1129,7 @@ impl App {
             .map(|s| {
                 let mut e = Entry::new(&s.title);
                 e.choose(s);
-                e.manual = true;
+                e.manual = s.url.scheme() != "file";
                 e
             })
             .collect();
@@ -1044,6 +1140,52 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resume_skips_completed_misses_and_manual_selections() {
+        let mut list = List {
+            name: "A".into(),
+            items: parse("One\nTwo\nThree\nFour"),
+        };
+        list.items[0].manual = true;
+        list.items[1].missed = true;
+        list.items[2].link = Some("https://soundcloud.com/band/test".into());
+        let mut restored: List =
+            serde_json::from_slice(&serde_json::to_vec(&list).unwrap()).unwrap();
+        assert_eq!(restored.batch(), vec![3]);
+        restored.items[3].missed = true;
+        assert_eq!(restored.batch(), vec![1, 3]);
+    }
+
+    #[test]
+    fn metadata_never_replaces_local_source() {
+        let mut e = Entry::new("One");
+        e.missed = true;
+        e.link = Some("file:///tmp/fixture.wav".into());
+        let track=serde_json::from_value(serde_json::json!({
+            "title":"One", "duration":120000, "genre":"Rock", "permalink_url":"https://soundcloud.com/artist/one",
+            "artwork_url":"https://i1.sndcdn.com/artworks-123-large.jpg?signature=test",
+            "user":{"username":"Artist"}, "urn":"soundcloud:tracks:1"
+        })).unwrap();
+        e.matched(track);
+        assert!(e.art.as_ref().is_some_and(|s| !s.contains('?')));
+        assert_eq!(e.genre.as_deref(), Some("Rock"));
+        assert!(!e.missed && !e.needs_match());
+        assert_eq!(e.song().unwrap().url.scheme(), "file");
+        assert!(e.song().unwrap().urn.is_none());
+    }
+
+    #[test]
+    fn csv_preserves_spotify_rows_with_remote_links() {
+        let rows = parse(
+            "Track URI,Track Name,Artist Name(s),Duration (ms),Genres,URL\nspotify:track:1,Name,Band,26000,Rock,https://open.spotify.com/track/1",
+        );
+        assert_eq!(rows[0].genre.as_deref(), Some("Rock"));
+        assert_eq!(rows[0].seconds, Some(26));
+        assert_eq!(seconds("1:02:03.4"), Some(3723));
+        assert_eq!(seconds("PT1H2M3S"), Some(3723));
+        assert!(rows[0].link.is_none());
+    }
+
     #[test]
     fn playlist_round_trip() {
         let dir = std::env::temp_dir().join(glib::uuid_string_random().as_str());

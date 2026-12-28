@@ -89,13 +89,21 @@ fn config(k: &str, v: &str) {
     let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(k), v));
 }
 pub fn apply(w: &impl IsA<gtk::Widget>, name: &str) {
+    // All layout observers must see the final palette in a single notification.
+    // In particular, switching between both SoundCloud styles keeps the EQ in place.
+    let _changes = w.freeze_notify();
+    let name = if name == "light" || STYLES.iter().any(|(s, ..)| *s == name) {
+        name
+    } else {
+        "modern"
+    };
     for (class, ..) in STYLES {
         w.remove_css_class(class)
     }
     for class in ["light", "soundcloud", "palette", "dynamic"] {
         w.remove_css_class(class)
     }
-    if name == "classic" || name == "light" {
+    if name == "classic" {
         w.add_css_class("light")
     }
     if matches!(name, "classic" | "sc-dark") {
@@ -103,11 +111,9 @@ pub fn apply(w: &impl IsA<gtk::Widget>, name: &str) {
     } else if name != "minimal" {
         w.add_css_class("dynamic")
     }
-    if STYLES.iter().any(|(s, ..)| *s == name) {
-        w.add_css_class(name);
-        if name != "modern" {
-            w.add_css_class("palette")
-        }
+    w.add_css_class(name);
+    if !matches!(name, "modern" | "light") {
+        w.add_css_class("palette")
     }
     w.queue_draw();
 }

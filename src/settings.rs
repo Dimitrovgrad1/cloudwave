@@ -114,14 +114,15 @@ impl Settings {
         self.cache = self.cache.clamp(1, 100);
         self
     }
+    pub fn effect_rate(&self) -> f64 {
+        match self.effect {
+            1 => 0.82,
+            2 => 1.23,
+            _ => 1.,
+        }
+    }
     pub fn rate(&self) -> f64 {
-        (self.speed
-            * match self.effect {
-                1 => 0.82,
-                2 => 1.23,
-                _ => 1.,
-            })
-        .clamp(0.5, 2.)
+        (self.speed * self.effect_rate()).clamp(0.5, 2.)
     }
 }
 impl Player {

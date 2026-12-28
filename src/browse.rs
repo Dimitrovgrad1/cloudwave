@@ -291,7 +291,13 @@ impl App {
                 .and_then(|v| v.parse::<u64>().ok())
                 .is_some()
         }) {
-            header.append(&self.download_set(vec![], Some(format!("/playlists/{urn}/tracks"))));
+            header.append(&self.download_set(
+                vec![],
+                Some((
+                    format!("/playlists/{urn}/tracks"),
+                    list.permalink_url.as_deref().and_then(public_link),
+                )),
+            ));
             self.section_page(&body, format!("/playlists/{urn}/tracks"), None);
         } else if self.tracks(&body, &list.tracks, true, false) == 0 {
             if let Some(url) = list.permalink_url.as_deref().and_then(public_link) {
@@ -576,6 +582,34 @@ impl App {
             ));
         }
     }
+    pub(super) fn unheard(&self, feed: &Page, recent: Option<&Page>) -> Page {
+        let mut heard = self.history.borrow().listened_urls();
+        let mut ids = std::collections::HashSet::new();
+        for song in recent
+            .into_iter()
+            .flat_map(|p| &p.tracks)
+            .filter_map(Track::song)
+        {
+            heard.insert(song.url);
+            if let Some(urn) = song.urn {
+                ids.insert(urn);
+            }
+        }
+        let tracks = feed
+            .tracks
+            .iter()
+            .filter(|t| {
+                t.song()
+                    .is_some_and(|s| heard.insert(s.url) && s.urn.is_none_or(|u| ids.insert(u)))
+            })
+            .cloned()
+            .collect();
+        Page {
+            tracks,
+            ..Default::default()
+        }
+    }
+
     pub fn dashboard(self: &Rc<Self>, main: &gtk::Box, side: &gtk::Box) {
         let account = self.account.borrow();
         let up = column(5);
@@ -585,29 +619,10 @@ impl App {
         if self.signed_in() {
             let charts = row(8);
             charts.append(&label("Charts", "section-title"));
-            for (name, kind) in [("Top 50 ↗", "top"), ("New & Hot ↗", "new")] {
-                let link = Url::parse(&format!("https://soundcloud.com/charts/{kind}")).unwrap();
-                let b = self.external(&link);
-                b.set_label(name);
-                charts.append(&b);
-            }
+            charts.append(&original::charts(self));
             main.append(&charts);
             if let Some(feed) = account.pages.get(FEED) {
-                let recent = self.history.borrow().recent();
-                let fresh = Page {
-                    tracks: feed
-                        .tracks
-                        .iter()
-                        .filter(|t| {
-                            !recent.iter().any(|s| s.url.as_str() == t.permalink_url)
-                                && !account.pages.get(RECENT).is_some_and(|p| {
-                                    p.tracks.iter().any(|u| u.permalink_url == t.permalink_url)
-                                })
-                        })
-                        .cloned()
-                        .collect(),
-                    ..Default::default()
-                };
+                let fresh = self.unheard(feed, account.pages.get(RECENT));
                 self.shelf(main, "Unheard Drops", None, &fresh);
             }
         }

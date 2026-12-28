@@ -38,6 +38,12 @@ impl History {
         }
     }
 
+    pub(super) fn listened_urls(&self) -> HashSet<Url> {
+        self.entries
+            .iter()
+            .filter_map(|entry| public_link(&entry.url))
+            .collect()
+    }
     pub fn recent(&self) -> Vec<Song> {
         self.entries
             .iter()
@@ -179,15 +185,6 @@ impl Mix {
                 .ok_or("Войди через SoundCloud")?
                 .search(query);
         }
-        if let Kind::System(urn, fallback) = &self.kind {
-            let mut guard = session.lock().map_err(|_| "Ошибка сеанса")?;
-            let api = guard.as_mut().ok_or("Войди через SoundCloud")?;
-            return match api.system_playlist(urn) {
-                Ok(p) => Ok(p.tracks),
-                Err(_) if !fallback.is_empty() => Ok(fallback.clone()),
-                Err(e) => Err(e),
-            };
-        }
         for seed in &self.seeds {
             // Release the credential lock between seeds to let playback requests through.
             let response = (|| {
@@ -214,7 +211,7 @@ impl Mix {
             match response {
                 Ok(tracks) => lists.push(tracks),
                 Err(message) => {
-                    let limited = message.contains("ограничил");
+                    let limited = message.contains("HTTP 429");
                     error = Some(message);
                     if limited {
                         break;
@@ -468,9 +465,7 @@ impl App {
     }
     pub fn play_mix(self: &Rc<Self>, mix: Mix, autoplay: bool) {
         if let Kind::Local(songs) = mix.kind {
-            let (order, _) = self
-                .store
-                .local(&mix.title, songs, &self.local_songs.borrow(), false);
+            let order = self.local_order(&mix.title, songs);
             self.detail_page(&mix.title);
             self.details.append(&label(&mix.title, "heading"));
             let save = gtk::Button::with_label("Сохранить как плейлист");
@@ -507,8 +502,8 @@ impl App {
                 order,
                 move |_| app.local_playlist(name.clone(), &order)
             ));
-            if autoplay && !order.is_empty() {
-                self.player.start_queue((order.clone(), 0));
+            if autoplay {
+                self.play_order(order.clone());
             }
             self.rows(&self.details, order.len(), 0, move |app, i| {
                 app.track_row(

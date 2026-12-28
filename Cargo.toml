@@ -1,12 +1,13 @@
 [package]
 name = "cloudwave"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 rust-version = "1.88"
 
 [dependencies]
 semver = "1"
 ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 base64 = "0.22"
 gtk = { package = "gtk4", version = "0.10", features = ["v4_10"] }
 libmpv2 = { version = "7.0.1", default-features = false }
@@ -22,7 +23,7 @@ strip = true
 
 [dependencies.tokio]
 version = "1"
-features = ["rt-multi-thread", "time"]
+features = ["rt-multi-thread", "time", "net", "io-util", "sync", "macros"]
 
 [build-dependencies]
 winresource = "0.1"

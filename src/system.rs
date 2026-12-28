@@ -356,7 +356,7 @@ fn windows(a: &Rc<App>, w: &gtk::ApplicationWindow) {
 }
 
 // Callers only provide constant labels. Never write URLs, profile names or response bodies.
-pub fn event(name: &'static str) {
+pub fn event(name: &str) {
     if cfg!(test) {
         return;
     }

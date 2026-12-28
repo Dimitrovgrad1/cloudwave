@@ -1,3 +1,4 @@
+mod login_browser;
 use super::*;
 use soundcloud::{User, cloud::Page};
 use std::collections::HashMap;
@@ -192,7 +193,7 @@ impl App {
             if cfg!(windows) {
                 "Windows Credential Manager или файл с защитой DPAPI."
             } else {
-                "Системная связка ключей или файл с правами 0600. На общем компьютере оставь флажок снятым."
+                "Secret Service, в том числе совместимый KWallet. Без доступной связки вход действует до выхода из приложения."
             },
             "subtitle",
         );
@@ -210,6 +211,7 @@ impl App {
             remember.set_visible(!pending);
             protection.set_visible(!pending);
         }
+        authlog::panel(self, content);
         action.set_sensitive(self.api_enabled.get());
         let reset_button = forget.clone();
         let start = Rc::new(glib::clone!(
@@ -251,7 +253,7 @@ impl App {
                     message.set_label(
                         "Жду ответа от SoundCloud. Чтобы отменить вход, закрой это окно.",
                     );
-                    open_url(&login.url, &message);
+
                     Some(login)
                 };
                 app.set_busy(true);
@@ -263,6 +265,39 @@ impl App {
                         next = child.next_sibling();
                     }
                 }
+                let waiting=pending.as_ref().and_then(|login|{
+                    let parent=message.parent().and_downcast::<gtk::Box>()?;
+                    let controls=row(8);
+                    let copy=gtk::Button::with_label("Скопировать ссылку для входа");
+                    let stop=gtk::Button::with_label("Отменить вход");
+                    controls.append(&copy);
+                    controls.append(&stop);
+                    parent.insert_child_after(&controls,Some(&message));
+                    let link=login.url.clone();
+                    copy.connect_clicked(move|b|{
+                        b.clipboard().set_text(link.as_str());
+                        b.set_label("Ссылка скопирована");
+                    });
+                    let cancel=login.cancel.clone();
+                    stop.connect_clicked(move|b|{
+                        cancel.store(true,Ordering::Release);
+                        b.set_sensitive(false)
+                    });
+                    let alternative=login_browser::offer(&message,&login.url);
+                    let url=login.url.clone();
+                    let weak=controls.downgrade();
+                    let note=message.clone();
+                    glib::spawn_future_local(async move{
+                        let opened=gio::spawn_blocking(move||browser::open(&url)).await.unwrap_or(false);
+                        if weak.upgrade().is_none_or(|b|b.parent().is_none()){return}
+                        if opened {authlog::mark("Ссылка передана браузеру");}
+                        else{
+                            authlog::failure("Запуск браузера","Нет обработчика HTTPS или запуск отклонён");
+                            note.set_label("Браузер не открылся. Скопируй ссылку и открой её на этом компьютере. Ссылка действует 5 минут, не пересылай её.");
+                        }
+                    });
+                    Some((parent,controls,alternative))
+                });
                 let save = remember.is_active();
                 let session = app.session.clone();
                 let button = button.clone();
@@ -270,12 +305,32 @@ impl App {
                 let forget = forget.clone();
                 let protection = protection.clone();
                 glib::spawn_future_local(async move {
+                    let grant = match pending {
+                        Some(login) => gio::spawn_blocking(move || login.wait())
+                            .await
+                            .unwrap_or_else(|_| Err("Не удалось дождаться входа.".into()))
+                            .map(Some),
+                        None => Ok(None),
+                    };
+                    if let Some((parent, controls, alternative)) = waiting {
+                        parent.remove(&controls);
+                        if let Some((parent, alternate)) = alternative {
+                            parent.remove(&alternate);
+                        }
+                        if grant.is_ok() {
+                            message.set_label("Ответ получен. Обмениваем код и загружаем профиль…");
+                        }
+                    } else if retry {
+                        message.set_label("Загрузка профиля…");
+                    }
                     let result = gio::spawn_blocking(move || {
-                        let data = pending.map(oauth::Login::wait).transpose()?;
+                        let data = grant?;
                         let mut guard = session.lock().map_err(|_| "Ошибка сеанса.")?;
                         let api = guard.as_mut().ok_or("Повтори вход через SoundCloud.")?;
-                        let (user,persisted)=if let Some((code,verifier))=data{
-                            api.sign_in(&code,&verifier,save)?
+                        let (user,persisted)=if let Some((code,verifier,reply))=data{
+                            let result=api.sign_in(&code,&verifier,save)?;
+                            reply.success();
+                            result
                         }else if retry{
                             api.complete_sign_in()?
                         }else{
@@ -287,8 +342,16 @@ impl App {
                     app.set_busy(false);
                     match result {
                         Ok(Ok((user, warning))) => {
+                            authlog::mark(if user.is_some() {
+                                "Интерфейс · вход выполнен"
+                            } else {
+                                "Интерфейс · выход"
+                            });
                             app.profile_changed(user);
                             dialog.close();
+                            if let Some(parent) = app.window.upgrade() {
+                                parent.present();
+                            }
                             if let Some(w) = warning {
                                 app.account.borrow_mut().notice = w;
                                 home::populate(&app);
@@ -296,6 +359,11 @@ impl App {
                         }
                         _ => {
                             button.set_sensitive(true);
+                            if !dialog.is_visible()
+                                && let Some(w) = app.window.upgrade()
+                            {
+                                w.present();
+                            }
                             if app
                                 .session
                                 .try_lock()

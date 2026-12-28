@@ -152,7 +152,11 @@ impl App {
     pub fn download(self: &Rc<Self>, songs: Vec<Song>) -> gtk::Button {
         self.download_set(songs, None)
     }
-    pub fn download_set(self: &Rc<Self>, songs: Vec<Song>, list: Option<String>) -> gtk::Button {
+    pub fn download_set(
+        self: &Rc<Self>,
+        songs: Vec<Song>,
+        list: Option<(String, Option<Url>)>,
+    ) -> gtk::Button {
         let b = gtk::Button::with_label("↓ Офлайн");
         b.set_tooltip_text(Some("Скачать разрешённые треки · нужен FFmpeg"));
         let weak = Rc::downgrade(self);
@@ -175,7 +179,8 @@ impl App {
             glib::spawn_future_local(async move {
                 let result = gio::spawn_blocking(move || {
                     let _guard = WRITER.lock().ok()?;
-                    if let Some(path) = list {
+                    let link = list.as_ref().and_then(|(_, u)| u.clone());
+                    if let Some((path, _)) = list {
                         let mut next = None;
                         let mut seen = std::collections::HashSet::new();
                         loop {
@@ -199,10 +204,25 @@ impl App {
                     }
                     let n = songs.len();
                     let mut count = 0;
+                    let mut order = Vec::new();
                     for song in songs {
+                        let url = song.url.clone();
                         if cache(&session, profile, &dir, song, limit).is_some() {
+                            order.push(url);
                             count += 1
                         }
+                    }
+                    if let Some(link) = link.filter(|_| count > 0) {
+                        let entries = order
+                            .iter()
+                            .filter(|url| path(&dir, url).is_file())
+                            .map(Url::as_str)
+                            .collect::<Vec<_>>();
+                        count = entries.len();
+                        settings::save(
+                            playlist_index(&dir, &link),
+                            &serde_json::to_vec(&entries).ok()?,
+                        );
                     }
                     Some((count, n))
                 })
@@ -334,22 +354,34 @@ impl App {
         }
         if url.path().contains("/sets/") {
             let session = self.session.clone();
+            let dir = self.player.profile.borrow().clone();
             let a = self.clone();
             let epoch = a.cloud_epoch.get();
             let id = a.player.generation_id();
             glib::spawn_future_local(async move {
-                let list =
-                    gio::spawn_blocking(move || session.lock().ok()?.as_mut()?.resolve(&url).ok())
-                        .await;
+                let list = gio::spawn_blocking(move || {
+                    let local = read_playlist(&dir, &url);
+                    if !local.is_empty() {
+                        return local;
+                    }
+                    if let Some(CatalogItem::Playlist(l)) = session
+                        .lock()
+                        .ok()
+                        .and_then(|mut s| s.as_mut()?.resolve(&url).ok())
+                    {
+                        return l.tracks.iter().filter_map(Track::song).collect();
+                    }
+                    Vec::new()
+                })
+                .await;
                 if a.cloud_epoch.get() != epoch || a.player.generation_id() != id {
                     return;
                 }
-                if let Ok(Some(CatalogItem::Playlist(l))) = list {
-                    let v: Vec<_> = l.tracks.iter().filter_map(Track::song).collect();
-                    if !v.is_empty() {
-                        a.player.start_queue((Rc::new(v), 0));
-                        return;
-                    }
+                if let Ok(v) = list
+                    && !v.is_empty()
+                {
+                    a.player.start_queue((Rc::new(v), 0));
+                    return;
                 }
                 a.player.status.set_label("Плейлист недоступен")
             });
@@ -379,6 +411,42 @@ impl App {
     }
 }
 
+fn playlist_index(dir: &Path, u: &Url) -> PathBuf {
+    dir.join("offline")
+        .join("playlists")
+        .join(key(u))
+        .with_extension("json")
+}
+fn read_playlist(dir: &Path, u: &Url) -> Vec<Song> {
+    let Some(entries) = fs::read(playlist_index(dir, u))
+        .ok()
+        .and_then(|v| serde_json::from_slice::<Vec<String>>(&v).ok())
+    else {
+        return vec![];
+    };
+    entries
+        .into_iter()
+        .filter_map(|s| {
+            let url = public_link(&s)?;
+            let file = path(dir, &url);
+            if !file.is_file() {
+                return None;
+            }
+            let meta = fs::read(file.with_extension("json")).ok()?;
+            let (source, title, author, urn, _) =
+                serde_json::from_slice::<(String, String, String, Option<String>, String)>(&meta)
+                    .ok()?;
+            (public_link(&source)? == url).then_some(Song {
+                url,
+                title,
+                author,
+                urn,
+                artwork: None,
+            })
+        })
+        .collect()
+}
+
 pub fn enforce(dir: PathBuf, limit: u32) {
     if cfg!(test) {
         return;
@@ -403,4 +471,34 @@ fn trim_removes_only_managed_files() {
             && d.join("original.flac").is_file()
     );
     fs::remove_dir_all(d).unwrap()
+}
+
+#[test]
+fn offline_playlist_keeps_order_and_skips_evicted_or_untrusted_entries() {
+    let root = std::env::temp_dir().join(glib::uuid_string_random().as_str());
+    let link = public_link("https://soundcloud.com/artist/sets/music").unwrap();
+    let index = playlist_index(&root, &link);
+    fs::create_dir_all(index.parent().unwrap()).unwrap();
+    let urls = [
+        "https://soundcloud.com/a/b",
+        "file:///etc/hosts",
+        "https://soundcloud.com/a/c",
+        "https://soundcloud.com/a/d",
+    ];
+    fs::write(index, serde_json::to_vec(&urls).unwrap()).unwrap();
+    for &source in &[urls[0], urls[3]] {
+        let file = path(&root, &public_link(source).unwrap());
+        fs::write(&file, b"local-fixture").unwrap();
+        fs::write(
+            file.with_extension("json"),
+            serde_json::json!([source, "Song", "Artist", null, ""]).to_string(),
+        )
+        .unwrap();
+    }
+    let songs = read_playlist(&root, &link);
+    assert_eq!(
+        songs.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(),
+        [urls[0], urls[3]]
+    );
+    fs::remove_dir_all(root).unwrap();
 }

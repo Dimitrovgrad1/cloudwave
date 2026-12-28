@@ -15,6 +15,14 @@ fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
     }
     for item in fs::read_dir(src)? {
         let item = item?;
+        // Old credentials are migrated via Secret Service / Credential Manager,
+        // never by copying a plaintext credential file or a logout marker.
+        if matches!(
+            item.file_name().to_str(),
+            Some("session.json" | "session.dat" | ".session-discarded" | ".keyring-051" | ".env")
+        ) {
+            continue;
+        }
         let target = dst.join(item.file_name());
         let kind = item.file_type()?;
         if kind.is_dir() {
@@ -78,7 +86,10 @@ fn copies_once_without_overwriting() {
     fs::write(&src, "[]").unwrap();
     fs::write(root.join("cloudwave/theme"), "light").unwrap();
     fs::write(root.join("volna/theme"), "dark").unwrap();
+    fs::write(root.join("volna/session.json"), "legacy").unwrap();
     migrate(&root).unwrap();
+    assert!(!root.join("cloudwave/session.json").exists());
+    assert!(root.join("volna/session.json").exists());
     let copy = root.join("cloudwave/profiles/1/history.json");
     assert_eq!(fs::read(&src).unwrap(), fs::read(&copy).unwrap());
     assert_eq!(fs::read(root.join("cloudwave/theme")).unwrap(), b"light");

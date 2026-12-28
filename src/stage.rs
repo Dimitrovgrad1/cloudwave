@@ -53,12 +53,31 @@ fn fetch(a: &Rc<App>, s: Song, lines: Rc<RefCell<Lines>>, fallback: gtk::Label) 
     let p = &a.player;
     let id = p.generation_id();
     let weak = Rc::downgrade(p);
-    let duration = p.seek.adjustment().upper().round() as u64;
+
     let use_lrc = p.prefs.borrow().lyrics && !p.prefs.borrow().streamer;
     let session = a.session.clone();
     glib::spawn_future_local(async move {
+        // Metadata may arrive after the queue generation changes. Do not query
+        // LRCLIB with the preceding track's duration or the initial 1 s range.
+        let mut duration = 0;
+        for _ in 0..50 {
+            let Some(p) = weak.upgrade().filter(|p| p.generation_id() == id) else {
+                return;
+            };
+            if p.seek.is_sensitive() && p.seek.adjustment().upper() > 1. {
+                duration = p.seek.adjustment().upper().round() as u64;
+                break;
+            }
+            if !use_lrc {
+                break;
+            }
+            glib::timeout_future(Duration::from_millis(100)).await;
+        }
         let data = gio::spawn_blocking(move || {
-            if use_lrc && let Some(text) = lyrics(&s, duration) {
+            if use_lrc
+                && duration > 1
+                && let Some(text) = lyrics(&s, duration)
+            {
                 return Some(text);
             }
             if s.url.scheme() == "https" {
