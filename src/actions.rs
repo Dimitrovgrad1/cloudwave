@@ -13,6 +13,81 @@ fn moved_index(current: usize, from: usize, to: usize) -> usize {
     }
 }
 impl App {
+    pub fn output_picker(self: &Rc<Self>) -> gtk::MenuButton {
+        let out = gtk::MenuButton::builder().label("Audio Output").build();
+        let outputs = gtk::Popover::new();
+        let devices = column(4);
+        let scroll = gtk::ScrolledWindow::builder()
+            .max_content_height(320)
+            .propagate_natural_height(true)
+            .min_content_width(300)
+            .child(&devices)
+            .build();
+        outputs.set_child(Some(&scroll));
+        out.set_popover(Some(&outputs));
+        let weak = Rc::downgrade(self);
+        let picker = out.downgrade();
+        outputs.connect_show(move |_| {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            clear(&devices);
+            let audio = app.player.audio();
+            let engine = audio.as_ref();
+            let n = engine
+                .and_then(|m| m.get_property::<i64>("audio-device-list/count").ok())
+                .unwrap_or_default();
+            let mut options = vec![("auto".to_string(), "Системный выход".to_string())];
+            for i in 0..n.min(60) {
+                if let Some(m) = engine
+                    && let Ok(name) =
+                        m.get_property::<String>(&format!("audio-device-list/{i}/name"))
+                    && name != "auto"
+                {
+                    let desc = m
+                        .get_property::<String>(&format!("audio-device-list/{i}/description"))
+                        .unwrap_or_else(|_| name.clone());
+                    options.push((name, desc));
+                }
+            }
+            for (name, desc) in options {
+                let b = gtk::Button::with_label(&desc);
+                if app.player.prefs.borrow().device == name {
+                    b.add_css_class("accent");
+                }
+                devices.append(&b);
+                let picker = picker.clone();
+                b.connect_clicked(glib::clone!(
+                    #[weak]
+                    app,
+                    move |b| {
+                        if app
+                            .player
+                            .audio()
+                            .as_ref()
+                            .is_some_and(|m| m.set_property("audio-device", name.as_str()).is_ok())
+                        {
+                            app.player.configure(|s| s.device = name.clone());
+                            if let Some(out) = picker.upgrade() {
+                                out.set_label(&desc.chars().take(24).collect::<String>());
+                                out.set_tooltip_text(Some(&desc));
+                            }
+                            if let Some(pop) = b
+                                .ancestor(gtk::Popover::static_type())
+                                .and_downcast::<gtk::Popover>()
+                            {
+                                pop.popdown();
+                            }
+                        } else {
+                            b.set_label("Выход недоступен")
+                        }
+                    }
+                ));
+            }
+        });
+        out
+    }
+
     pub fn queue_row(self: &Rc<Self>, songs: Rc<Vec<Song>>, i: usize) -> gtk::Box {
         let line = self.track_row(
             songs[i].clone(),
@@ -302,48 +377,7 @@ impl App {
                         .upgrade()
                         .map_or(440, |w| (w.height() - 150).clamp(280, 620)),
                 );
-                let out = gtk::MenuButton::builder().label("Audio Output").build();
-                let outputs = gtk::Popover::new();
-                let devices = column(4);
-                outputs.set_child(Some(&devices));
-                out.set_popover(Some(&outputs));
-                body.append(&out);
-                let audio = app.player.audio();
-                let engine = audio.as_ref();
-                let n = engine
-                    .and_then(|m| m.get_property::<i64>("audio-device-list/count").ok())
-                    .unwrap_or_default();
-                let mut options = vec![("auto".to_string(), "Системный выход".to_string())];
-                for i in 0..n.min(60) {
-                    if let Some(m) = engine
-                        && let Ok(name) =
-                            m.get_property::<String>(&format!("audio-device-list/{i}/name"))
-                        && name != "auto"
-                    {
-                        let desc = m
-                            .get_property::<String>(&format!("audio-device-list/{i}/description"))
-                            .unwrap_or_else(|_| name.clone());
-                        options.push((name, desc));
-                    }
-                }
-                for (name, desc) in options {
-                    let b = gtk::Button::with_label(&desc);
-                    devices.append(&b);
-                    b.connect_clicked(glib::clone!(
-                        #[weak]
-                        app,
-                        move |b| {
-                            if app.player.audio().as_ref().is_some_and(|m| {
-                                m.set_property("audio-device", name.as_str()).is_ok()
-                            }) {
-                                app.player.configure(|s| s.device = name.clone());
-                                b.set_label("✓ Выбрано")
-                            } else {
-                                b.set_label("Выход недоступен")
-                            }
-                        }
-                    ));
-                }
+                body.append(&app.output_picker());
                 crate::stage::menu(&app, &body, pop);
                 let Some(song) = app.player.song() else {
                     return;

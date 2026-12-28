@@ -164,15 +164,24 @@ fn action(body: &gtk::Box, name: &str, f: impl Fn(&gtk::Button) + 'static) {
 }
 fn line(body: &gtk::Box, name: &str, w: &impl IsA<gtk::Widget>) {
     let r = row(10);
+    r.add_css_class("pref-row");
+    w.set_valign(gtk::Align::Center);
     let l = label(name, "track-title");
     l.set_hexpand(true);
+    l.set_mnemonic_widget(Some(w));
     r.append(&l);
     r.append(w);
     body.append(&r)
 }
 fn matches(w: &gtk::Widget, q: &str) -> bool {
+    if w.downcast_ref::<gtk::Expander>().is_some_and(|e| {
+        e.label()
+            .is_some_and(|name| name.to_lowercase().contains(q))
+    }) {
+        return true;
+    }
     if w.downcast_ref::<gtk::Label>()
-        .is_some_and(|l| l.text().to_lowercase().contains(q))
+        .is_some_and(|l| l.text().to_lowercase().replace('ё', "е").contains(q))
         || w.tooltip_text()
             .is_some_and(|t| t.to_lowercase().contains(q))
     {
@@ -188,7 +197,8 @@ fn matches(w: &gtk::Widget, q: &str) -> bool {
     false
 }
 pub fn build(app: &Rc<App>, dialog: &gtk::Window, appearance: gtk::Box, category: u32) {
-    let root = column(10);
+    dialog.add_css_class("preferences");
+    let root = column(12);
     root.set_margin_top(16);
     root.set_margin_bottom(16);
     root.set_margin_start(18);
@@ -199,27 +209,83 @@ pub fn build(app: &Rc<App>, dialog: &gtk::Window, appearance: gtk::Box, category
         .hexpand(true)
         .build();
     top.append(&search);
+    search.set_tooltip_text(Some("Ctrl+F — найти настройку, Esc — очистить поиск"));
     let names = [
         "Внешний вид",
         "Аудио",
         "Аккаунт SoundCloud",
-        "Медиатека / Кэш / Импорт",
+        "Медиатека",
         "Горячие клавиши",
         "Интеграции",
         "Система",
         "Обновления",
-        "Бэкап / Логи",
+        "Копии и журнал",
     ];
     let nav = gtk::DropDown::from_strings(&names);
     top.prepend(&nav);
+    nav.set_visible(false);
     root.append(&top);
+    let panes = row(16);
+    let menu = gtk::ListBox::new();
+    menu.add_css_class("navigation-sidebar");
+    menu.set_selection_mode(gtk::SelectionMode::Single);
+    for (name, icon) in names.iter().zip([
+        "preferences-desktop-theme-symbolic",
+        "audio-volume-high-symbolic",
+        "avatar-default-symbolic",
+        "folder-music-symbolic",
+        "input-keyboard-symbolic",
+        "network-workgroup-symbolic",
+        "preferences-system-symbolic",
+        "software-update-available-symbolic",
+        "document-save-symbolic",
+    ]) {
+        let item = row(10);
+        item.append(&gtk::Image::from_icon_name(icon));
+        let caption = label(name, "pref-name");
+        caption.set_wrap(false);
+        item.append(&caption);
+        menu.append(&item);
+    }
+    let side = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&menu)
+        .build();
+    panes.append(&side);
+    dialog.connect_realize(glib::clone!(
+        #[weak]
+        side,
+        #[weak]
+        nav,
+        move |window| {
+            if let Some(surface) = window.surface() {
+                surface.connect_layout(glib::clone!(
+                    #[weak]
+                    side,
+                    #[weak]
+                    nav,
+                    move |_, width, _| {
+                        let wide = width >= 800;
+                        if side.is_visible() != wide {
+                            side.set_visible(wide);
+                            nav.set_visible(!wide);
+                        }
+                    }
+                ));
+            }
+        }
+    ));
     let body = column(14);
+    let empty = label("Ничего не найдено. Попробуй другое название.", "subtitle");
+    empty.set_visible(false);
+    body.append(&empty);
     body.set_margin_top(12);
     body.set_margin_bottom(26);
     let scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Automatic)
         .vscrollbar_policy(gtk::PolicyType::Automatic)
         .overlay_scrolling(false)
+        .hexpand(true)
         .min_content_height(260)
         .propagate_natural_height(false)
         .vexpand(true)
@@ -241,14 +307,18 @@ pub fn build(app: &Rc<App>, dialog: &gtk::Window, appearance: gtk::Box, category
     ));
     note.set_xalign(0.);
     note.set_wrap(true);
-    appearance.prepend(&note);
-    appearance.prepend(&site);
+    note.add_css_class("subtitle");
+    let site_panel = column(6);
+    site_panel.append(&site);
+    site_panel.append(&note);
+    appearance.append(&site_panel);
     let pages: Vec<_> = names
         .iter()
         .enumerate()
         .map(|(i, name)| {
             let b = if i == 0 { appearance.clone() } else { page() };
             b.add_css_class("preferences-section");
+            b.set_spacing(10);
             b.prepend(&label(name, "section-title"));
             body.append(&b);
             b.set_visible(i == 0);
@@ -265,7 +335,8 @@ pub fn build(app: &Rc<App>, dialog: &gtk::Window, appearance: gtk::Box, category
                 .build();
             let p = p.clone();
             w.connect_active_notify(move |w| p.configure(|s| s.$v = w.is_active()));
-            line(&pages[$i], $name, &w)
+            line(&pages[$i], $name, &w);
+            w
         }};
     }
     macro_rules! num {
@@ -274,9 +345,18 @@ pub fn build(app: &Rc<App>, dialog: &gtk::Window, appearance: gtk::Box, category
             w.set_value(s.$v as f64);
             let p = p.clone();
             w.connect_value_changed(move |w| p.configure(|s| s.$v = w.value() as _));
-            line(&pages[$i], $name, &w)
+            line(&pages[$i], $name, &w);
+            w
         }};
     }
+    let output = app.output_picker();
+    output.set_label(if s.device == "auto" {
+        "Системный выход"
+    } else {
+        "Выбрать устройство"
+    });
+    output.set_tooltip_text(Some("Audio Output · динамики и наушники"));
+    line(&pages[1], "Устройство вывода звука", &output);
     line(&pages[1], "Эквалайзер · 10 полос", &effects::equalizer(p));
     let fx = gtk::DropDown::from_strings(&[
         "Без эффектов",
@@ -289,16 +369,21 @@ pub fn build(app: &Rc<App>, dialog: &gtk::Window, appearance: gtk::Box, category
     fx.set_tooltip_text(Some("DSP Slowed Reverb Nightcore 8D Bass Boost"));
     let pp = p.clone();
     fx.connect_selected_notify(move |w| pp.configure(|s| s.effect = w.selected()));
-    line(&pages[1], "DSP", &fx);
+    line(&pages[1], "Звуковые эффекты · DSP", &fx);
     num!(1, "Скорость ×", speed, 0.5, 2., 0.05);
     flag!(1, "Нормализация громкости · LUFS", lufs);
-    num!(1, "Цель LUFS", target, -24., -9., 1.);
+    num!(1, "Целевая громкость · LUFS", target, -24., -9., 1.);
     flag!(1, "Моно вместо стерео", mono);
-    num!(1, "Crossfade · секунд", fade, 0., 12., 1.);
-    flag!(1, "Gapless при нулевом Crossfade", gapless);
+    let fade = num!(1, "Crossfade · секунд", fade, 0., 12., 1.);
+    let gapless = flag!(1, "Без пауз между треками · Gapless", gapless);
+    gapless.set_tooltip_text(Some("Доступно при Crossfade 0 секунд"));
+    gapless.set_sensitive(fade.value_as_int() == 0);
+    fade.connect_value_changed(move |spin| gapless.set_sensitive(spin.value_as_int() == 0));
     flag!(1, "Продолжать с последней позиции", resume);
     flag!(1, "Автоволна после очереди", radio);
-    app.account_controls(&pages[2], dialog);
+    let account = column(12);
+    app.account_controls(&account, dialog);
+    pages[2].append(&account);
     let d = dialog.downgrade();
     let a = app.clone();
     action(
@@ -372,26 +457,36 @@ pub fn build(app: &Rc<App>, dialog: &gtk::Window, appearance: gtk::Box, category
         "subtitle",
     ));
     flag!(5, "Discord Rich Presence", discord);
-    flag!(5, "Показывать на паузе", paused);
-    discord::settings(&pages[5], p);
-    flag!(5, "Last.fm Scrobbling", lastfm);
+    flag!(5, "Показывать в Discord на паузе", paused);
+    let discord_panel = column(10);
+    discord::settings(&discord_panel, p);
+    pages[5].append(&discord_panel);
+    flag!(5, "Скробблинг Last.fm", lastfm);
     pages[5].append(&label(
-        "Переменные окружения LASTFM_API_KEY, LASTFM_SECRET, LASTFM_SESSION",
+        "Для Last.fm нужны LASTFM_API_KEY, LASTFM_SECRET и LASTFM_SESSION.",
         "subtitle",
     ));
     flag!(5, "Тексты LRCLIB", lyrics);
     flag!(5, "Streamer Mode · скрыть личные данные", streamer);
     flag!(5, "OBS · текстовый источник", obs);
-    pages[5].append(&label(
+    let obs_path = label(
         &dir().join("now-playing.txt").display().to_string(),
         "subtitle",
-    ));
+    );
+    obs_path.set_selectable(true);
+    obs_path.set_wrap_mode(pango::WrapMode::WordChar);
+    obs_path.set_tooltip_text(Some("Путь к файлу OBS"));
+    pages[5].append(&obs_path);
     flag!(6, "Автозапуск", startup);
     flag!(6, "Закрывать в трей", tray);
     flag!(6, "Системные уведомления", notify);
     flag!(6, "Track HUD · 3 секунды", hud);
-    network::panel(&pages[6]);
-    updater::settings(app, &pages[7]);
+    let network_panel = column(10);
+    network::panel(&network_panel);
+    pages[6].append(&network_panel);
+    let updates = column(12);
+    updater::settings(app, &updates);
+    pages[7].append(&updates);
     let backup = dir().join("settings.backup.json");
     let file = backup.clone();
     let pp = p.clone();
@@ -430,55 +525,137 @@ pub fn build(app: &Rc<App>, dialog: &gtk::Window, appearance: gtk::Box, category
             }
         },
     );
-    pages[8].append(&label(
+    let log = gtk::Expander::builder().label("Журнал событий").build();
+    let events = label(
         &fs::read_to_string(dir().join("events.log")).unwrap_or_else(|_| "Журнал пуст".into()),
         "subtitle",
-    ));
+    );
+    events.set_selectable(true);
+    events.set_wrap_mode(pango::WrapMode::WordChar);
+    log.set_child(Some(&events));
+    pages[8].append(&log);
     let a = app.clone();
     let d = dialog.downgrade();
-    action(&top, "Сбросить", move |_| {
-        a.player.configure(|v| *v = Settings::default());
-        a.player.discord.reset();
-        save(dir().join("proxy"), b"");
-        a.layout.set(100);
-        a.player.volume.set_value(75.);
-        if let Some(w) = a.window.upgrade() {
-            design::apply(&w, "modern");
-            w.remove_css_class("playable");
-            w.remove_css_class("bouncy");
-            save(dir().join("theme"), b"modern");
-            save(dir().join("wave"), b"classic-wave");
+    action(
+        &pages[8],
+        "Сбросить настройки…",
+        move |_| {
+            let Some(d) = d.upgrade() else { return };
+            let confirmation = gtk::AlertDialog::builder()
+            .message("Сбросить настройки CloudWave?")
+            .detail("Оформление, звук и интеграции вернутся к исходным значениям. Аккаунт, плейлисты и история сохранятся.")
+            .buttons(["Отмена", "Сбросить"]).cancel_button(0).default_button(0).build();
+            let a = a.clone();
+            glib::spawn_future_local(async move {
+                if confirmation.choose_future(Some(&d)).await != Ok(1) {
+                    return;
+                }
+                a.player.configure(|v| *v = Settings::default());
+                a.player.discord.reset();
+                save(dir().join("proxy"), b"");
+                a.layout.set(100);
+                a.player.volume.set_value(75.);
+                if let Some(w) = a.window.upgrade() {
+                    design::apply(&w, "modern");
+                    w.remove_css_class("playable");
+                    w.remove_css_class("bouncy");
+                    save(dir().join("theme"), b"modern");
+                    save(dir().join("wave"), b"classic-wave");
+                }
+                d.close();
+            });
+        },
+    );
+    let adj = scroll.vadjustment();
+    let filter = Rc::new(move |index: u32, text: &str| {
+        adj.set_value(0.);
+        let q = text.trim().to_lowercase().replace('ё', "е");
+        let mut any = false;
+        for (i, section) in pages.iter().enumerate() {
+            let all = q.is_empty()
+                || names[i].to_lowercase().contains(&q)
+                || i == 8 && matches!(q.as_str(), "бэкап" | "бекап" | "логи" | "backup")
+                || i == 0 && matches!(q.as_str(), "тема" | "темы" | "дизайн");
+            let mut found = false;
+            let mut child = section.first_child().and_then(|title| title.next_sibling());
+            while let Some(w) = child {
+                let hit = all || matches(&w, &q);
+                w.set_visible(hit);
+                found |= hit;
+                child = w.next_sibling();
+            }
+            section.set_visible(if q.is_empty() {
+                i == index as usize
+            } else {
+                found
+            });
+            any |= found;
         }
-        if let Some(d) = d.upgrade() {
-            d.close()
-        }
+        empty.set_visible(!any);
     });
-    let reset_scroll = scroll.vadjustment();
-    let n = nav.downgrade();
-    let groups = pages.clone();
-    search.connect_search_changed(move |e| {
-        reset_scroll.set_value(0.);
-        let q = e.text().trim().to_lowercase();
-        if let Some(n) = n.upgrade() {
-            n.set_sensitive(q.is_empty());
-            for (i, g) in groups.iter().enumerate() {
-                g.set_visible(if q.is_empty() {
-                    i == n.selected() as usize
-                } else {
-                    matches(g.upcast_ref(), &q)
-                })
+    let update = filter.clone();
+    search.connect_changed(glib::clone!(
+        #[weak]
+        nav,
+        move |e| update(nav.selected(), &e.text())
+    ));
+    menu.connect_row_selected(glib::clone!(
+        #[weak]
+        nav,
+        #[weak]
+        search,
+        move |_, r| {
+            if let Some(r) = r {
+                nav.set_selected(r.index() as u32);
+                search.set_text("");
             }
         }
-    });
-    let adj = scroll.vadjustment();
-    nav.connect_selected_notify(move |n| {
-        for (i, g) in pages.iter().enumerate() {
-            g.set_visible(i == n.selected() as usize)
+    ));
+    menu.connect_row_activated(glib::clone!(
+        #[weak]
+        search,
+        move |_, _| search.set_text("")
+    ));
+    nav.connect_selected_notify(glib::clone!(
+        #[weak]
+        menu,
+        #[weak]
+        search,
+        move |n| {
+            search.set_text("");
+            menu.select_row(menu.row_at_index(n.selected() as i32).as_ref());
+            filter(n.selected(), "");
         }
-        adj.set_value(0.)
-    });
-    nav.set_selected(category);
-    root.append(&scroll);
+    ));
+    menu.select_row(menu.row_at_index(category as i32).as_ref());
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed(glib::clone!(
+        #[weak]
+        search,
+        #[weak]
+        dialog,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
+        move |_, key, _, mods| {
+            if key == gdk::Key::Escape {
+                if search.text().is_empty() {
+                    dialog.close();
+                } else {
+                    search.set_text("");
+                }
+            } else if key == gdk::Key::f && mods.contains(gdk::ModifierType::CONTROL_MASK) {
+                search.grab_focus();
+                search.select_region(0, -1);
+            } else {
+                return glib::Propagation::Proceed;
+            }
+            glib::Propagation::Stop
+        }
+    ));
+    dialog.add_controller(keys);
+    panes.append(&scroll);
+    root.append(&panes);
     dialog.set_child(Some(&root));
 }
 

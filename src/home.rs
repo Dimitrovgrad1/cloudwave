@@ -219,6 +219,28 @@ pub fn backdrop(window: &gtk::ApplicationWindow, player: &Rc<Player>) -> gtk::Ov
     scene
 }
 
+fn mix_cover(app: &App, mix: Option<&mixes::Mix>, slot: usize, size: i32) -> gtk::Overlay {
+    let genre = || {
+        mixes::Mix::genre(
+            MIXES[slot % MIXES.len()].name,
+            MIXES[slot % MIXES.len()].term,
+        )
+    };
+    if !app.player.prefs.borrow().streamer {
+        let url = match mix {
+            Some(m) => m.artwork(&app.store),
+            None => genre().artwork(&app.store),
+        };
+        if let Some(url) = url {
+            return app.artwork(Some(url), size);
+        }
+    }
+    let frame = fixed_art(webhome::art(mix.map_or(slot, |m| m.cover_slot(slot))), size);
+    frame.remove_css_class("portrait");
+    frame.add_css_class("cover");
+    frame
+}
+
 pub fn populate(app: &Rc<App>) {
     clear(&app.landing);
     let personal = Rc::new(app.personal_mixes());
@@ -246,10 +268,17 @@ pub fn populate(app: &Rc<App>) {
     copy.set_valign(gtk::Align::Center);
     copy.set_vexpand(false);
     copy.append(&label("CLOUDWAVE   /   МИКСЫ", "eyebrow"));
-    let heading = label(&titles[0].0, "hero-heading");
+    let heading = single_line(&titles[0].0, "hero-heading");
+    heading.set_max_width_chars(20);
     copy.append(&heading);
     let meta = row(12);
-    meta.append(&fixed_art(include_bytes!("art/photo1.jpg"), 34));
+    let portraits = gtk::Stack::new();
+    for i in 0..4.min(card_count) {
+        let cover = mix_cover(app, personal.get(i), i, 34);
+        cover.add_css_class("portrait");
+        portraits.add_named(&cover, Some(&i.to_string()));
+    }
+    meta.append(&portraits);
     meta.append(&label("CloudWave", "byline"));
     meta.append(&label("·", "genre"));
     let subtitle = single_line(&titles[0].1, "genre");
@@ -284,6 +313,7 @@ pub fn populate(app: &Rc<App>) {
     buttons[0].add_css_class("chosen");
     for (i, button) in buttons.iter().enumerate() {
         let peers: Vec<_> = buttons.iter().map(|b| b.downgrade()).collect();
+        let portraits = portraits.clone();
         let index = selected.clone();
         let heading = heading.clone();
         let subtitle = subtitle.clone();
@@ -294,7 +324,9 @@ pub fn populate(app: &Rc<App>) {
             }
             b.add_css_class("chosen");
             index.set(i);
+            portraits.set_visible_child_name(&i.to_string());
             heading.set_label(&titles[i].0);
+            heading.set_tooltip_text(Some(&titles[i].0));
             subtitle.set_label(&titles[i].1);
             subtitle.set_tooltip_text(Some(&titles[i].1));
         });
@@ -407,23 +439,14 @@ pub fn populate(app: &Rc<App>) {
     main.append(&heading);
     main.append(&scroll);
     for i in 0..card_count {
-        let slot = personal.get(i).map_or(i, |m| m.cover_slot(i));
-        let art: &'static [u8] = match slot % 8 {
-            6 => include_bytes!("art/chrome1.png"),
-            7 => include_bytes!("art/photo1.jpg"),
-            n => MIXES[n].art,
-        };
         let card = gtk::Button::new();
         card.add_css_class("mix");
         let info = column(4);
-        let frame = gtk::Overlay::new();
-        frame.set_child(Some(&column(0)));
-        frame.add_overlay(&picture(art, 1));
-        frame.set_overflow(gtk::Overflow::Hidden);
-        frame.add_css_class("cover");
-        frame.set_size_request(154, 154);
+        let frame = mix_cover(app, personal.get(i), i, 154);
         frame.set_margin_bottom(6);
-        quick_play(&frame).connect_clicked(glib::clone!(
+        let play = quick_play(&frame);
+        play.set_tooltip_text(Some(&format!("Слушать · {}", titles[i].0)));
+        play.connect_clicked(glib::clone!(
             #[weak]
             app,
             #[strong]
@@ -447,6 +470,7 @@ pub fn populate(app: &Rc<App>) {
         ));
         cards.append(&card);
     }
+    webhome::stations(app, &main);
     app.mix_inputs(&main);
     app.dashboard(&main, &side);
     // Keep the existing home tree alive. Only build the web view the first time

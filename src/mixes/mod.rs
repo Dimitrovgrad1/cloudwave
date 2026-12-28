@@ -127,6 +127,8 @@ pub struct Mix {
     pub subtitle: String,
     kind: Kind,
     seeds: Vec<Url>,
+    lead: Option<Url>,
+    sources: Vec<Track>,
     known: HashSet<Url>,
     day: usize,
 }
@@ -166,6 +168,8 @@ impl Mix {
             title: title.into(),
             subtitle: term.into(),
             kind: Kind::Search(term.into()),
+            lead: None,
+            sources: vec![],
             seeds: vec![],
             known: HashSet::new(),
             day: 0,
@@ -190,9 +194,17 @@ impl Mix {
             let response = (|| {
                 let mut guard = session.lock().map_err(|_| "Ошибка подключения к API.")?;
                 let api = guard.as_mut().ok_or("Подключи SoundCloud в настройках.")?;
-                let track = match api.resolve(seed)? {
-                    CatalogItem::Track(track) => *track,
-                    CatalogItem::Playlist(list) => return Ok(list.tracks),
+                let track = if let Some(t) = self
+                    .sources
+                    .iter()
+                    .find(|t| public_link(&t.permalink_url).as_ref() == Some(seed))
+                {
+                    t.clone()
+                } else {
+                    match api.resolve(seed)? {
+                        CatalogItem::Track(track) => *track,
+                        CatalogItem::Playlist(list) => return Ok(list.tracks),
+                    }
                 };
                 if matches!(self.kind, Kind::Replay) {
                     return Ok(vec![track]);
@@ -200,11 +212,16 @@ impl Mix {
                 let urn = track.urn.as_deref().ok_or("У трека нет идентификатора.")?;
                 let mut tracks = match api.station(urn) {
                     Ok(list) => list.tracks,
-                    Err(_) if matches!(self.kind, Kind::Daily) => Vec::new(),
+                    Err(e)
+                        if matches!(self.kind, Kind::Daily | Kind::Genre(_))
+                            && !e.contains("HTTP 429") =>
+                    {
+                        Vec::new()
+                    }
                     Err(error) => return Err(error),
                 };
-                if matches!(self.kind, Kind::Daily) {
-                    tracks.push(track);
+                if matches!(self.kind, Kind::Daily | Kind::Genre(_)) {
+                    tracks.insert(0, track);
                 }
                 Ok::<_, String>(tracks)
             })();
@@ -278,6 +295,8 @@ pub fn build(bookmarks: &[String], history: &History, day: usize) -> Vec<Mix> {
         title: title.into(),
         subtitle: subtitle.into(),
         kind,
+        lead: None,
+        sources: vec![],
         seeds,
         known: known.clone(),
         day,
@@ -332,12 +351,12 @@ pub fn build(bookmarks: &[String], history: &History, day: usize) -> Vec<Mix> {
         seeds.iter().rev().take(4).cloned().collect(),
         day + 1,
     ));
-    for i in 0..3 {
+    for i in 0..3.min(seeds.len()) {
         mixes.push(mix(
             &format!("Daily Mix {}", i + 1),
             "По жанрам",
             Kind::Genre(i),
-            seeds.iter().take(4).cloned().collect(),
+            seeds.iter().skip(i).step_by(3).take(4).cloned().collect(),
             day + i,
         ));
     }
@@ -349,6 +368,59 @@ pub fn build(bookmarks: &[String], history: &History, day: usize) -> Vec<Mix> {
         day,
     ));
     mixes
+}
+
+// Use the same library snapshot for the genre, artwork and station requests.
+fn personalize(mixes: &mut [Mix], tracks: &[Track], history: &History) {
+    let genres = pool::genre_groups(tracks);
+    let mut used = HashSet::new();
+    for m in mixes {
+        if let Kind::Genre(i) = m.kind
+            && let Some(genre) = genres.get(i)
+        {
+            let mut artists = HashSet::new();
+            let key = pool::normalize_genre(genre);
+            m.seeds = tracks
+                .iter()
+                .filter(|t| {
+                    t.genre
+                        .as_deref()
+                        .is_some_and(|g| pool::normalize_genre(g) == key)
+                })
+                .filter_map(Track::song)
+                .filter(|s| artists.insert(s.author.to_lowercase()))
+                .map(|s| s.url)
+                .take(4)
+                .collect();
+            m.subtitle = genre.clone();
+        }
+        m.sources = tracks
+            .iter()
+            .filter(|t| public_link(&t.permalink_url).is_some_and(|u| m.seeds.contains(&u)))
+            .cloned()
+            .collect();
+        let artwork = |url: &Url| {
+            m.sources
+                .iter()
+                .find(|t| public_link(&t.permalink_url).as_ref() == Some(url))
+                .and_then(Track::artwork)
+                .or_else(|| {
+                    history
+                        .entries
+                        .iter()
+                        .find(|e| e.url == url.as_str())?
+                        .artwork
+                        .as_deref()
+                        .and_then(cdn_url)
+                })
+        };
+        m.lead = m
+            .seeds
+            .iter()
+            .filter_map(artwork)
+            .find(|u| used.insert(u.clone()))
+            .or_else(|| m.seeds.iter().find_map(artwork));
+    }
 }
 
 fn local_mixes(songs: &[Song], history: &History, day: usize) -> Vec<Mix> {
@@ -375,6 +447,8 @@ fn local_mixes(songs: &[Song], history: &History, day: usize) -> Vec<Mix> {
                 kind: Kind::Local(items),
                 day,
                 known: HashSet::new(),
+                lead: None,
+                sources: vec![],
                 seeds: vec![],
             });
         }
@@ -460,6 +534,31 @@ impl App {
         {
             m.subtitle = "По твоей медиатеке и истории".into();
         }
+        let tracks: Vec<_> = [account::LIKES, account::RECENT]
+            .into_iter()
+            .filter_map(|key| cloud.pages.get(key))
+            .flat_map(|page| &page.tracks)
+            .filter(|t| t.song().is_some())
+            .cloned()
+            .collect();
+        personalize(&mut mixes, &tracks, &history);
+        if let Some(page) = cloud.pages.get(account::STATIONS) {
+            let mut ids = HashSet::new();
+            let official = page.lists.iter().filter_map(|list| {
+                let urn = list.urn.as_deref()?;
+                if !urn.starts_with("soundcloud:system-playlists:personalized-tracks::")
+                    || !ids.insert(urn)
+                {
+                    return None;
+                }
+                let mut mix = pool::system(urn, &list.title, list.tracks.clone());
+                mix.lead = mix
+                    .lead
+                    .or_else(|| list.artwork_url.as_deref().and_then(cdn_url));
+                Some(mix)
+            });
+            mixes.splice(0..0, official);
+        }
         self.store.extend(&mut mixes);
         mixes
     }
@@ -489,6 +588,7 @@ impl App {
                             }
                             app.store
                                 .local(&name, songs.clone(), &app.local_songs.borrow(), true);
+                            app.schedule_home();
                         }
                         app.play_mix(item, false)
                     }

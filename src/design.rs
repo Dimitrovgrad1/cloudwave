@@ -181,7 +181,8 @@ pub fn init(w: &gtk::ApplicationWindow, b: &gtk::Button, connect: bool) {
     ));
 }
 pub fn cards(w: &gtk::ApplicationWindow, d: &gtk::Window, content: &gtk::Box) {
-    content.append(&label("Оформление", "section-title"));
+    let themes = column(8);
+    themes.append(&label("Оформление", "pref-heading"));
     let grid = gtk::Grid::new();
     grid.set_column_homogeneous(true);
     grid.set_row_spacing(6);
@@ -221,7 +222,19 @@ pub fn cards(w: &gtk::ApplicationWindow, d: &gtk::Window, content: &gtk::Box) {
         let text = label(title, "body");
         text.set_wrap(true);
         text.set_max_width_chars(21);
-        box_.append(&text);
+        let caption = row(4);
+        text.set_hexpand(true);
+        caption.append(&text);
+        let selected = gtk::Image::from_icon_name("object-select-symbolic");
+        selected.set_tooltip_text(Some("Текущая тема"));
+        selected.set_visible(d.has_css_class(name));
+        d.connect_css_classes_notify(glib::clone!(
+            #[weak]
+            selected,
+            move |dialog| selected.set_visible(dialog.has_css_class(name))
+        ));
+        caption.append(&selected);
+        box_.append(&caption);
         b.set_child(Some(&box_));
         grid.attach(&b, i as i32 % 2, i as i32 / 2, 1, 1);
         b.connect_clicked(glib::clone!(
@@ -236,7 +249,8 @@ pub fn cards(w: &gtk::ApplicationWindow, d: &gtk::Window, content: &gtk::Box) {
             }
         ));
     }
-    content.append(&grid);
+    themes.append(&grid);
+    content.append(&themes);
     let wave = gtk::DropDown::from_strings(&["Classic", "Playable", "Bouncy"]);
     wave.set_selected(if w.has_css_class("bouncy") {
         2
@@ -258,8 +272,12 @@ pub fn cards(w: &gtk::ApplicationWindow, d: &gtk::Window, content: &gtk::Box) {
             config("wave", name)
         }
     ));
-    content.append(&label("Звуковая волна", "subtitle"));
-    content.append(&wave);
+    let wave_row = row(8);
+    let wave_label = label("Звуковая волна", "track-title");
+    wave_label.set_hexpand(true);
+    wave_row.append(&wave_label);
+    wave_row.append(&wave);
+    content.append(&wave_row);
 }
 
 pub fn track_banner(top: &gtk::Box, art: &gtk::Overlay) -> gtk::Overlay {

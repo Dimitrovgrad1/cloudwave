@@ -407,7 +407,17 @@ impl App {
         path: Option<&'static str>,
         page: &Page,
     ) {
-        if page.tracks.is_empty() && page.lists.is_empty() {
+        let lists: Vec<_> = page
+            .lists
+            .iter()
+            .filter(|l| {
+                path != Some(STATIONS)
+                    || !l.urn.as_deref().is_some_and(|u| {
+                        u.starts_with("soundcloud:system-playlists:personalized-tracks::")
+                    })
+            })
+            .collect();
+        if page.tracks.is_empty() && lists.is_empty() {
             return;
         }
         let top = row(8);
@@ -476,7 +486,7 @@ impl App {
             ));
             items.append(&card);
         }
-        for list in page.lists.iter().take(16) {
+        for list in lists.into_iter().take(16) {
             let (card, play) = self.tile(
                 &list.title,
                 &format!(
@@ -755,6 +765,18 @@ impl App {
 }
 
 fn list_art(list: &Collection) -> Option<Url> {
+    if list
+        .urn
+        .as_deref()
+        .is_some_and(|s| s.starts_with("soundcloud:system-playlists:"))
+        && let Some(art) = list
+            .tracks
+            .iter()
+            .filter_map(Track::song)
+            .find_map(|s| s.artwork)
+    {
+        return Some(art);
+    }
     list.artwork_url
         .as_deref()
         .and_then(cdn_url)

@@ -1280,7 +1280,7 @@ impl App {
             .transient_for(&window)
             .modal(true)
             .title("Настройки CloudWave")
-            .default_width(780)
+            .default_width((window.width() - 54).clamp(600, 960))
             .default_height((window.height() - 80).clamp(420, 720))
             .destroy_with_parent(true)
             .build();
@@ -1289,7 +1289,7 @@ impl App {
 
         let content = page();
         let zoom = row(8);
-        let title = label("Масштаб", "section-title");
+        let title = label("Масштаб", "track-title");
         title.set_hexpand(true);
         zoom.append(&title);
         let smaller = gtk::Button::with_label("−");
@@ -1560,7 +1560,25 @@ mod tests {
                 assert_eq!(settings.title().as_deref(),Some("Настройки CloudWave"));
                 let root=settings.child().unwrap().downcast::<gtk::Box>().unwrap();
                 let nav=root.first_child().unwrap().first_child().unwrap().downcast::<gtk::DropDown>().unwrap();
-                let scroll=root.last_child().unwrap().downcast::<gtk::ScrolledWindow>().unwrap();
+                let panes=root.last_child().unwrap();
+                let scroll=panes.last_child().unwrap().downcast::<gtk::ScrolledWindow>().unwrap();
+                let search=root.first_child().unwrap().last_child().unwrap().downcast::<gtk::SearchEntry>().unwrap();
+                nav.set_selected(1);
+                pause().await;
+                save_preview(&settings,"CW_AUDIO");
+                let content = scroll.child().unwrap().first_child().unwrap();
+                let empty = content.first_child().unwrap();
+                search.set_text("zz-no-setting");
+                assert!(empty.is_visible());
+                search.set_text("LUFS");
+                assert!(!empty.is_visible());
+                let audio = empty.next_sibling().unwrap().next_sibling().unwrap();
+                assert!(audio.is_visible());
+                assert_eq!(std::iter::successors(audio.first_child(), |w| w.next_sibling()).filter(|w| w.is_visible()).count(), 3);
+                pause().await;
+                save_preview(&settings,"CW_RESULTS");
+                search.set_text("");
+                nav.set_selected(2);
                 assert_eq!(nav.model().unwrap().n_items(),9);
                 assert_eq!(nav.selected(),2);
                 settings.set_default_size(620,430);

@@ -16,12 +16,18 @@ struct Database {
 struct LocalPool {
     updated_at: u64,
     urls: Vec<String>,
+    #[serde(default)]
+    cover: Option<String>,
     played_ids: HashSet<String>,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Pool {
     updated_at: u64,
     tracks: Vec<Track>,
+    #[serde(default)]
+    cover: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    remaining: Vec<Track>,
     played_ids: HashSet<String>,
     genre: Option<String>,
     #[serde(default)]
@@ -29,8 +35,43 @@ struct Pool {
     overlap: Option<usize>,
 }
 impl Pool {
+    fn set_soundcloud_order(&mut self, tracks: Vec<Track>) {
+        let mut ids = HashSet::new();
+        let mut urls = HashSet::new();
+        let mut ordered = tracks
+            .into_iter()
+            .filter(|t| {
+                t.song()
+                    .is_some_and(|s| ids.insert(id(&s)) && urls.insert(s.url))
+            })
+            .map(|mut t| {
+                clean(&mut t);
+                t
+            });
+        self.tracks = ordered.by_ref().take(40).collect();
+        self.remaining = ordered.collect();
+    }
+
+    fn artwork(&self) -> Option<Url> {
+        self.cover
+            .as_deref()
+            .and_then(cdn_url)
+            .or_else(|| self.tracks.iter().find_map(Track::artwork))
+    }
+
+    fn pin_cover(&mut self, lead: Option<Url>) {
+        self.cover = lead.or_else(|| self.artwork()).map(|mut u| {
+            u.set_query(None);
+            u.set_fragment(None);
+            u.to_string()
+        });
+    }
+
     // Keep the full playback order alive even as old entries leave the persisted window.
     fn append(&mut self, queue: &[Song], extra: Vec<Track>) -> Vec<Song> {
+        if self.cover.is_none() {
+            self.pin_cover(None);
+        }
         let mut next = queue.to_vec();
         next.extend(extra.iter().filter_map(Track::song));
         self.tracks.extend(extra);
@@ -80,6 +121,23 @@ fn personalized(input: &str) -> Option<String> {
     ))
 }
 impl Mix {
+    pub fn artwork(&self, store: &Store) -> Option<Url> {
+        let db = store.db.borrow();
+        if let Kind::Local(songs) = &self.kind {
+            return db
+                .local
+                .get(&format!("local:{}", self.title))
+                .and_then(|p| p.cover.as_deref().and_then(cdn_url))
+                .or_else(|| songs.iter().find_map(|s| s.artwork.clone()));
+        }
+        if matches!(self.kind, Kind::Station) && self.lead.is_some() {
+            return self.lead.clone();
+        }
+        db.pools
+            .get(&self.key())
+            .and_then(Pool::artwork)
+            .or_else(|| self.lead.clone())
+    }
     pub fn cover_slot(&self, default: usize) -> usize {
         match self.kind {
             Kind::Genre(i) => i + 4,
@@ -171,6 +229,11 @@ impl Store {
         let rebuild = force || cached.is_empty() || now().saturating_sub(p.updated_at) >= 86400;
         let ordered = if rebuild {
             p.urls = items.iter().map(|s| s.url.to_string()).collect();
+            p.cover = items.iter().find_map(|s| s.artwork.clone()).map(|mut u| {
+                u.set_query(None);
+                u.set_fragment(None);
+                u.to_string()
+            });
             p.updated_at = now().max(p.updated_at.saturating_add(1));
             p.played_ids.clear();
             items
@@ -189,7 +252,9 @@ impl Store {
     pub(super) fn extend(&self, mixes: &mut Vec<Mix>) {
         let db = self.db.borrow();
         for urn in &db.pins {
-            mixes.push(system(urn, "SoundCloud", vec![]));
+            if !mixes.iter().any(|m| m.key() == *urn) {
+                mixes.push(system(urn, "SoundCloud", vec![]));
+            }
         }
         for (uid, name) in &db.blends {
             mixes.push(Mix {
@@ -197,6 +262,8 @@ impl Store {
                 subtitle: "Blend".into(),
                 kind: Kind::Blend(*uid),
                 known: HashSet::new(),
+                lead: None,
+                sources: vec![],
                 seeds: vec![],
                 day: 0,
             });
@@ -237,10 +304,15 @@ impl Store {
         }
     }
 }
-fn system(urn: &str, title: &str, fallback: Vec<Track>) -> Mix {
+pub(super) fn system(urn: &str, title: &str, fallback: Vec<Track>) -> Mix {
     Mix {
         title: title.into(),
-        subtitle: urn.rsplit("::").next().unwrap_or_default().into(),
+        subtitle: "Подборка SoundCloud".into(),
+        lead: fallback
+            .iter()
+            .filter_map(Track::song)
+            .find_map(|s| s.artwork),
+        sources: vec![],
         kind: Kind::System(urn.into(), fallback),
         seeds: vec![],
         known: HashSet::new(),
@@ -361,13 +433,13 @@ fn select(
     }
     result
 }
-fn normalize_genre(genre: &str) -> String {
+pub(super) fn normalize_genre(genre: &str) -> String {
     genre.trim().trim_start_matches('#').trim().to_lowercase()
 }
 
 // Each Daily Mix uses a different cluster. Variants like "House" and
 // "#HOUSE" must not consume two of the three slots.
-fn genre_groups(tracks: &[Track]) -> Vec<String> {
+pub(super) fn genre_groups(tracks: &[Track]) -> Vec<String> {
     let mut counts = HashMap::new();
     let mut seen = HashSet::new();
     for t in tracks {
@@ -454,7 +526,7 @@ fn prepare(m: &Mix, session: Arc<Mutex<Option<Session>>>) -> Result<(Pool, Vec<T
         .collect::<HashSet<_>>()
         .len()
         < 30
-        && !matches!(m.kind, Kind::Replay | Kind::Blend(_))
+        && !matches!(m.kind, Kind::Replay | Kind::Blend(_) | Kind::System(..))
     {
         let seeds: Vec<_> = tracks
             .iter()
@@ -475,7 +547,11 @@ fn prepare(m: &Mix, session: Arc<Mutex<Option<Session>>>) -> Result<(Pool, Vec<T
         }
     }
     if let Kind::Genre(i) = m.kind {
-        p.genre = genre_groups(&tracks).into_iter().nth(i);
+        p.genre = if m.subtitle != "По жанрам" {
+            Some(m.subtitle.clone())
+        } else {
+            genre_groups(&tracks).into_iter().nth(i)
+        };
     }
     Ok((p, tracks))
 }
@@ -574,10 +650,36 @@ impl App {
             kind: Kind::Station,
             title: format!("Радио · {}", s.title),
             subtitle: s.author.clone(),
+            lead: s.artwork.clone(),
+            sources: vec![],
             seeds: vec![s.url.clone()],
             known: HashSet::new(),
             day: 0,
         }
+    }
+    pub fn suggested_stations(&self) -> Vec<Mix> {
+        let account = self.account.borrow();
+        let mut artists = HashSet::new();
+        let mut urls = HashSet::new();
+        [account::RECENT, account::LIKES]
+            .into_iter()
+            .filter_map(|key| account.pages.get(key))
+            .flat_map(|p| &p.tracks)
+            .filter_map(|t| {
+                let song = t.song()?;
+                if song.urn.is_none()
+                    || !urls.insert(song.url.clone())
+                    || (!song.author.is_empty() && !artists.insert(artist(&song)))
+                {
+                    return None;
+                }
+                let mut mix = Self::station_mix(&song);
+                mix.title = song.title;
+                mix.sources.push(t.clone());
+                Some(mix)
+            })
+            .take(12)
+            .collect()
     }
     pub fn radio(self: &Rc<Self>, s: &Song) {
         self.play_mix(Self::station_mix(s), true)
@@ -613,7 +715,7 @@ impl App {
                 };
                 p.tracks = select(
                     list.tracks,
-                    &[s],
+                    std::slice::from_ref(&s),
                     &p,
                     &app.store.db.borrow(),
                     &HashSet::new(),
@@ -624,6 +726,7 @@ impl App {
                     pane.append(&label("Нет доступных треков.", "subtitle"));
                     return;
                 }
+                p.pin_cover(s.artwork.clone());
                 let p = app
                     .store
                     .db
@@ -688,7 +791,7 @@ impl App {
                 .unwrap_or_else(|_| Err("Ошибка загрузки".into()))
                 .and_then(|(mut p, tracks)| {
                     let mut tracks = tracks;
-                    if force && tracks.len() > 1 {
+                    if force && tracks.len() > 1 && !matches!(m.kind, Kind::System(..)) {
                         let offset = glib::random_int_range(1, tracks.len() as i32) as usize;
                         tracks.rotate_left(offset)
                     }
@@ -705,18 +808,27 @@ impl App {
                         tracks.extend(likes.tracks.clone());
                     }
                     candidates_for(&key, &mut tracks, &m.known);
-                    p.tracks = select(
-                        tracks,
-                        &[],
-                        &p,
-                        &app.store.db.borrow(),
-                        &m.known,
-                        key == "Моя волна",
-                        40,
-                    );
+                    if matches!(m.kind, Kind::System(..)) {
+                        p.set_soundcloud_order(tracks);
+                    } else {
+                        p.tracks = select(
+                            tracks,
+                            &[],
+                            &p,
+                            &app.store.db.borrow(),
+                            &m.known,
+                            key == "Моя волна",
+                            40,
+                        );
+                    }
                     if p.tracks.is_empty() {
                         return Err("Нет подходящих треков".into());
                     }
+                    p.pin_cover(if matches!(m.kind, Kind::Station) {
+                        m.lead.clone()
+                    } else {
+                        None
+                    });
                     if let Some(old) = &cached {
                         p.updated_at = p.updated_at.max(old.updated_at.saturating_add(1))
                     }
@@ -795,10 +907,26 @@ impl App {
         self.search_status
             .set_label(&format!("{}  ·  {}   {}", m.title, songs.len(), subtitle));
         let actions = row(6);
+        if let Some(art) = m.artwork(&self.store) {
+            actions.append(&self.artwork(Some(art), 72));
+        }
+        let listen = round_button("media-playback-start-symbolic", "Слушать микс");
+        listen.connect_clicked(glib::clone!(
+            #[weak(rename_to=app)]
+            self,
+            #[strong]
+            songs,
+            move |_| app.play_order(songs.clone())
+        ));
+        actions.append(&listen);
+        actions.set_valign(gtk::Align::Center);
         self.results.append(&actions);
+        listen.set_valign(gtk::Align::Center);
         let refresh = gtk::Button::with_label("Обновить микс");
+        refresh.set_valign(gtk::Align::Center);
         actions.append(&refresh);
         let save = gtk::Button::with_label("Сохранить как плейлист");
+        save.set_valign(gtk::Align::Center);
         actions.append(&save);
         let msg = column(2);
         self.results.append(&msg);
@@ -982,12 +1110,35 @@ impl App {
                 return;
             };
             let changed = p.played_ids.insert(id(song));
+            if q.len().saturating_sub(i + 1) <= 5 && !p.remaining.is_empty() {
+                let mut seen: HashSet<_> = q.iter().map(id).collect();
+                let mut urls: HashSet<_> = q.iter().map(|s| s.url.clone()).collect();
+                p.remaining.retain(|t| {
+                    t.song().is_some_and(|s| {
+                        !p.played_ids.contains(&id(&s)) && seen.insert(id(&s)) && urls.insert(s.url)
+                    })
+                });
+                let extra = p
+                    .remaining
+                    .drain(..12.min(p.remaining.len()))
+                    .collect::<Vec<_>>();
+                if !extra.is_empty() {
+                    let next = Rc::new(p.append(&q, extra));
+                    drop(db);
+                    self.store.save();
+                    self.store.bind(&next, key, version);
+                    self.player.replace_queue((next, i));
+                    self.update_up();
+                    self.refresh_queue_view();
+                    return;
+                }
+            }
             drop(db);
             if changed {
                 self.store.save();
             }
         }
-        if q.len().saturating_sub(i + 1) > 5 {
+        if q.len().saturating_sub(i + 1) > 5 || key == "На повторе" {
             return;
         }
         let binding = (key.clone(), version);
@@ -1093,6 +1244,82 @@ mod tests {
     fn track(i: usize) -> Track {
         serde_json::from_value(serde_json::json!({"title":format!("Song {i}"),"urn":format!("soundcloud:tracks:{i}"),"permalink_url":format!("https://soundcloud.com/a/{i}?x=1"),"user":{"username":format!("Artist {}",i%7)},"duration":180000})).unwrap()
     }
+    #[test]
+    fn soundcloud_order_and_cover_survive_refill_and_restart() {
+        let mut pool = Pool::default();
+        let mut lead = track(0);
+        lead.artwork_url = Some("https://i1.sndcdn.com/lead.jpg?secret=value".into());
+        let mut blocked = track(23);
+        blocked.access = Some("blocked".into());
+        pool.set_soundcloud_order(
+            [blocked, lead.clone(), lead]
+                .into_iter()
+                .chain((1..65).map(track))
+                .collect(),
+        );
+        pool.pin_cover(None);
+        assert_eq!(pool.tracks.len(), 40);
+        assert_eq!(pool.remaining.len(), 25);
+        let q = pool
+            .tracks
+            .iter()
+            .filter_map(Track::song)
+            .collect::<Vec<_>>();
+        let extra = pool.remaining.drain(..12).collect();
+        let order = pool.append(&q, extra);
+        assert_eq!(order.len(), 52);
+        for (i, s) in order.iter().enumerate() {
+            assert_eq!(s.title, format!("Song {i}"));
+        }
+        let data = serde_json::to_string(&pool).unwrap();
+        assert!(!data.contains("secret"));
+        let restored: Pool = serde_json::from_str(&data).unwrap();
+        assert_eq!(
+            restored.artwork().unwrap().as_str(),
+            "https://i1.sndcdn.com/lead.jpg"
+        );
+        assert_eq!(restored.remaining[0].title, "Song 52");
+    }
+
+    #[test]
+    fn genre_seeds_and_art_are_distinct() {
+        let tracks: Vec<_> = (0..12)
+            .map(|i| {
+                let mut t = track(i);
+                t.genre = Some(["House", "Rock", "Pop"][i % 3].into());
+                t.artwork_url = Some(format!("https://i1.sndcdn.com/{i}.jpg"));
+                t
+            })
+            .collect();
+        let links = tracks
+            .iter()
+            .map(|t| t.permalink_url.clone())
+            .collect::<Vec<_>>();
+        let mut mixes = build(&links, &History::default(), 11);
+        personalize(&mut mixes, &tracks, &History::default());
+        let daily: Vec<_> = mixes
+            .iter()
+            .filter(|m| matches!(m.kind, Kind::Genre(_)))
+            .collect();
+        assert_eq!(daily.len(), 3);
+        assert_eq!(
+            daily
+                .iter()
+                .filter_map(|m| m.artwork(&Store::default()))
+                .collect::<HashSet<_>>()
+                .len(),
+            3
+        );
+        for m in daily {
+            assert_eq!(m.seeds.len(), 4);
+            assert!(
+                m.sources
+                    .iter()
+                    .all(|t| t.genre.as_ref() == Some(&m.subtitle))
+            );
+        }
+    }
+
     #[test]
     fn sparse_mix_uses_all_unique_tracks_and_alternates_two_artists() {
         let items: Vec<_> = (0..20).map(|i| track(i * 7 + i % 2)).collect();
@@ -1202,6 +1429,41 @@ mod tests {
             application.register(gio::Cancellable::NONE).unwrap();
             let app = build_window(&application, false);
             let win = app.window.upgrade().unwrap();
+            let urn = "soundcloud:system-playlists:personalized-tracks::demo";
+            let mut first = track(1);
+            first.artwork_url = Some("https://i1.sndcdn.com/demo.jpg".into());
+            let list = soundcloud::cloud::Collection {
+                title: "Test mix".into(),
+                urn: Some(urn.into()),
+                tracks: vec![first.clone()],
+                artwork_url: None,
+                track_count: Some(1),
+                permalink_url: None,
+            };
+            app.store.db.borrow_mut().pins.push(urn.into());
+            app.account.borrow_mut().pages.insert(
+                account::STATIONS.into(),
+                soundcloud::cloud::Page {
+                    lists: vec![list.clone(), list],
+                    ..Default::default()
+                },
+            );
+            app.account.borrow_mut().pages.insert(
+                account::LIKES.into(),
+                soundcloud::cloud::Page {
+                    tracks: vec![first.clone(), track(8), track(2)],
+                    ..Default::default()
+                },
+            );
+            let mixes = app.personal_mixes();
+            assert_eq!(mixes[0].key(), urn);
+            assert_eq!(mixes.iter().filter(|m| m.key() == urn).count(), 1);
+            assert_eq!(mixes[0].artwork(&app.store), first.artwork());
+            let stations = app.suggested_stations();
+            assert_eq!(stations.len(), 2);
+            assert_eq!(stations[0].artwork(&app.store), first.artwork());
+            app.account.borrow_mut().pages.clear();
+            app.store.db.borrow_mut().pins.clear();
             let lib: Vec<_> = (0..85)
                 .map(|i| {
                     let mut s = track(i).song().unwrap();

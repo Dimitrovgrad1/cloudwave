@@ -5,7 +5,7 @@ use account::{FEED, FOLLOWING, LIKES, RECENT, SETS, STATIONS};
 
 const SIDE: i32 = 154;
 
-fn art(slot: usize) -> &'static [u8] {
+pub(super) fn art(slot: usize) -> &'static [u8] {
     match slot % 8 {
         6 => include_bytes!("art/chrome1.png"),
         7 => include_bytes!("art/photo1.jpg"),
@@ -84,6 +84,7 @@ fn card(
     cover.set_size_request(SIDE, SIDE);
     cover.set_margin_bottom(5);
     let play = quick_play(cover);
+    play.set_tooltip_text(Some(&format!("Слушать · {title}")));
     play.set_halign(gtk::Align::Center);
     play.set_valign(gtk::Align::Center);
     info.append(cover);
@@ -100,9 +101,7 @@ fn card(
 fn mixed(app: &Rc<App>, root: &gtk::Box, name: &str, entries: &Rc<Vec<mixes::Mix>>, offset: usize) {
     let items = carousel(root, name, None);
     for (i, m) in entries.iter().enumerate() {
-        let frame = fixed_art(art(m.cover_slot(i) + offset), SIDE);
-        frame.remove_css_class("portrait");
-        frame.add_css_class("cover");
+        let frame = mix_cover(app, Some(m), i + offset, SIDE);
         let (open, play) = card(&items, &frame, &m.title, &m.subtitle);
         for (btn, autoplay) in [(open, false), (play, true)] {
             btn.connect_clicked(glib::clone!(
@@ -308,6 +307,13 @@ fn links(app: &Rc<App>, side: &gtk::Box) {
     side.append(&links);
 }
 
+pub(super) fn stations(app: &Rc<App>, main: &gtk::Box) {
+    let entries = Rc::new(app.suggested_stations());
+    if !entries.is_empty() {
+        mixed(app, main, "Станции по твоим трекам", &entries, 0)
+    }
+}
+
 pub(super) fn public_mixes(app: &Rc<App>, main: &gtk::Box, offset: usize) {
     let genres = MIXES
         .iter()
@@ -349,6 +355,7 @@ pub(super) fn populate(
     if !personal.is_empty() {
         mixed(app, &main, "Для тебя", personal, 0)
     }
+    stations(app, &main);
     if !recent.is_empty() {
         songs(
             app,
@@ -498,6 +505,32 @@ fn discover_window() {
         application.register(gio::Cancellable::NONE).unwrap();
         let app = build_window(&application, false);
         let win = app.window.upgrade().unwrap();
+        // Exercise both layouts with cached covers only, without contacting the CDN.
+        let mut page = soundcloud::cloud::Page::default();
+        for (i, title) in [
+            "Северный ветер",
+            "Ритм города",
+            "Очень длинное название трека для проверки обрезки",
+            "Вечерний свет",
+            "Тихий океан",
+            "Дорога",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let url = Url::parse(&format!("https://i1.sndcdn.com/test-{i}.jpg")).unwrap();
+            let texture = gdk::Texture::from_bytes(&glib::Bytes::from_static(art(i))).unwrap();
+            app.covers
+                .ready
+                .borrow_mut()
+                .push_back((url.clone(), texture));
+            page.tracks.push(serde_json::from_value(serde_json::json!({
+                "title":title, "genre":(["Ambient","House","Rock"][i%3]), "permalink_url":format!("https://soundcloud.com/test/{i}"),
+                "urn":format!("soundcloud:tracks:{i}"), "artwork_url":url.as_str(), "user":{"username": format!("Артист {}", i+1)}
+            })).unwrap());
+        }
+        app.account.borrow_mut().pages.insert(LIKES.into(), page);
+        super::populate(&app);
         win.set_default_size(1440, 900);
         let native = app.landing.first_child().unwrap();
         let web = app.landing.last_child().unwrap();

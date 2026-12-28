@@ -235,3 +235,15 @@ window.cloudwave.stage .current-line {color:#ff9158;font-size:23px;font-weight:8
 window.cloudwave.stage .subtitle {color:#cccad6;}
 .page.preferences-section {padding: 10px 14px 18px;}
 .preferences-section entry.error {outline: 1px solid #e97872;}
+.cloudwave.preferences .navigation-sidebar {background:transparent; padding: 2px;}
+.cloudwave.preferences .navigation-sidebar row {padding: 10px 12px; margin-bottom: 3px; border-radius: 9px;}
+.cloudwave.preferences .navigation-sidebar row:not(:selected) {color:inherit;}
+.cloudwave.preferences .navigation-sidebar row:selected {font-weight: 700;}
+.cloudwave.preferences .pref-row {min-height: 34px; padding: 3px 0;}
+.cloudwave.preferences .pref-row .track-title {font-weight: 550;}
+.cloudwave.preferences .preferences-section {padding: 8px 16px 18px; border-radius: 12px;}
+.cloudwave.preferences .preferences-section > .section-title {margin-bottom: 4px;}
+.cloudwave.preferences searchentry {min-height: 36px;}
+.cloudwave.preferences .pref-heading {font-size: 17px; font-weight: 650;}
+.cloudwave.preferences .preferences-section .section-title {font-size: 20px; letter-spacing: -0.4px;}
+.cloudwave.preferences .preferences-section > .section-title:first-child {font-size: 25px;}
