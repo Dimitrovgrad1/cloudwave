@@ -116,6 +116,7 @@ pub enum Kind {
     System(String, Vec<Track>),
     Blend(u64),
     Discover,
+    Similar(String),
     Station,
     Replay,
     Local(Vec<Song>),
@@ -174,6 +175,9 @@ impl Mix {
             known: HashSet::new(),
             day: 0,
         }
+    }
+    pub fn for_profile(&self) -> bool {
+        matches!(self.kind, Kind::Genre(_) | Kind::System(..))
     }
     pub fn is_local(&self) -> bool {
         matches!(self.kind, Kind::Local(_))
@@ -237,7 +241,7 @@ impl Mix {
             }
         }
         let exclude = match self.kind {
-            Kind::Discover => self.known.clone(),
+            Kind::Discover | Kind::Similar(_) => self.known.clone(),
             Kind::Station => self.seeds.iter().cloned().collect(),
             _ => HashSet::new(),
         };

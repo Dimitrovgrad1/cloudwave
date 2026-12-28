@@ -155,6 +155,7 @@ impl Mix {
     }
     fn key(&self) -> String {
         match &self.kind {
+            Kind::Similar(artist) => format!("similar:{artist}"),
             Kind::Station => format!("radio:{}", self.seeds[0]),
             Kind::System(urn, _) => urn.clone(),
             Kind::Blend(uid) => format!("blend:{uid}"),
@@ -164,7 +165,12 @@ impl Mix {
     fn valid(&self, p: &Pool, time: u64) -> bool {
         let period = match self.kind {
             Kind::Discover => 604800,
-            Kind::Search(_) | Kind::Daily | Kind::Fresh | Kind::Genre(_) | Kind::Replay => 86400,
+            Kind::Similar(_)
+            | Kind::Search(_)
+            | Kind::Daily
+            | Kind::Fresh
+            | Kind::Genre(_)
+            | Kind::Replay => 86400,
             _ => return true,
         };
         time.saturating_sub(p.updated_at) < period
@@ -466,7 +472,7 @@ pub(super) fn genre_groups(tracks: &[Track]) -> Vec<String> {
 // The same exclusions apply after broadening a station and on every refill.
 // The title keys are the existing on-disk keys, independent of the UI theme.
 fn candidates_for(key: &str, tracks: &mut Vec<Track>, known: &HashSet<Url>) {
-    if key == "Открытия недели" {
+    if key == "Открытия недели" || key.starts_with("similar:") {
         tracks.retain(|t| t.song().is_some_and(|s| !known.contains(&s.url)));
     } else if let Some(seed) = key.strip_prefix("radio:") {
         tracks.retain(|t| t.song().is_some_and(|s| s.url.as_str() != seed));
@@ -657,6 +663,65 @@ impl App {
             day: 0,
         }
     }
+    pub fn more_like_yours(&self) -> Vec<Mix> {
+        let account = self.account.borrow();
+        let tracks = [account::LIKES, account::RECENT]
+            .into_iter()
+            .filter_map(|key| account.pages.get(key))
+            .flat_map(|page| &page.tracks);
+        let mut known = self.history.borrow().listened_urls();
+        known.extend(
+            self.library
+                .borrow()
+                .links
+                .iter()
+                .flatten()
+                .filter_map(|u| public_link(u)),
+        );
+        let mut groups = Vec::<Mix>::new();
+        let mut seen = HashSet::new();
+        for t in tracks {
+            let Some(song) = t.song() else { continue };
+            known.insert(song.url.clone());
+            if song.author.trim().is_empty() || song.urn.is_none() || !seen.insert(song.url.clone())
+            {
+                continue;
+            }
+            let key = t
+                .user
+                .as_ref()
+                .and_then(|u| u.id())
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| format!("name:{}", artist(&song)));
+            if let Some(m) = groups
+                .iter_mut()
+                .find(|m| matches!(&m.kind, Kind::Similar(k) if k == &key))
+            {
+                if m.seeds.len() < 3 {
+                    m.seeds.push(song.url);
+                    m.sources.push(t.clone());
+                }
+            } else {
+                groups.push(Mix {
+                    title: format!("{} Mix", song.author),
+                    subtitle: format!("По треку «{}»", song.title),
+                    kind: Kind::Similar(key),
+                    seeds: vec![song.url],
+                    lead: song.artwork,
+                    sources: vec![t.clone()],
+                    known: HashSet::new(),
+                    day: (now() / 86400) as usize,
+                });
+            }
+        }
+        groups.sort_by_key(|m| std::cmp::Reverse(m.seeds.len()));
+        groups.truncate(12);
+        for m in &mut groups {
+            m.known = known.clone();
+        }
+        groups
+    }
+
     pub fn suggested_stations(&self) -> Vec<Mix> {
         let account = self.account.borrow();
         let mut artists = HashSet::new();
@@ -824,7 +889,7 @@ impl App {
                     if p.tracks.is_empty() {
                         return Err("Нет подходящих треков".into());
                     }
-                    p.pin_cover(if matches!(m.kind, Kind::Station) {
+                    p.pin_cover(if matches!(m.kind, Kind::Station | Kind::Similar(_)) {
                         m.lead.clone()
                     } else {
                         None
@@ -1459,6 +1524,16 @@ mod tests {
             assert_eq!(mixes[0].key(), urn);
             assert_eq!(mixes.iter().filter(|m| m.key() == urn).count(), 1);
             assert_eq!(mixes[0].artwork(&app.store), first.artwork());
+            let similar = app.more_like_yours();
+            assert_eq!(similar.len(), 2);
+            assert_eq!(similar[0].seeds.len(), 2);
+            assert_eq!(similar[0].artwork(&app.store), first.artwork());
+            assert!(!similar[0].for_profile());
+            assert!(mixes[0].for_profile());
+            let mut candidates = vec![first.clone(), track(2), track(8), track(22)];
+            candidates_for(&similar[0].key(), &mut candidates, &similar[0].known);
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].title, "Song 22");
             let stations = app.suggested_stations();
             assert_eq!(stations.len(), 2);
             assert_eq!(stations[0].artwork(&app.store), first.artwork());

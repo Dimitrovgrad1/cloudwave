@@ -17,7 +17,7 @@ fn carousel(parent: &gtk::Box, name: &str, more: Option<gtk::Button>) -> gtk::Bo
     let section = column(13);
     section.add_css_class("sc-section");
     let heading = row(8);
-    let caption = label(name, "section-title");
+    let caption = single_line(name, "section-title");
     caption.set_hexpand(true);
     heading.append(&caption);
     if let Some(b) = more {
@@ -98,7 +98,13 @@ fn card(
     (b, play)
 }
 
-fn mixed(app: &Rc<App>, root: &gtk::Box, name: &str, entries: &Rc<Vec<mixes::Mix>>, offset: usize) {
+pub(super) fn mixed(
+    app: &Rc<App>,
+    root: &gtk::Box,
+    name: &str,
+    entries: &Rc<Vec<mixes::Mix>>,
+    offset: usize,
+) {
     let items = carousel(root, name, None);
     for (i, m) in entries.iter().enumerate() {
         let frame = mix_cover(app, Some(m), i + offset, SIDE);
@@ -331,6 +337,7 @@ pub(super) fn populate(
     web: &gtk::Box,
     side: &gtk::Box,
     personal: &Rc<Vec<mixes::Mix>>,
+    recommendations: &impl Fn(&gtk::Box),
 ) {
     let main = column(0);
     main.set_hexpand(true);
@@ -352,6 +359,7 @@ pub(super) fn populate(
         recent = app.history.borrow().recent()
     }
     let local = app.local_songs.borrow();
+    recommendations(&main);
     if !personal.is_empty() {
         mixed(app, &main, "Для тебя", personal, 0)
     }
@@ -529,11 +537,23 @@ fn discover_window() {
                 "urn":format!("soundcloud:tracks:{i}"), "artwork_url":url.as_str(), "user":{"username": format!("Артист {}", i+1)}
             })).unwrap());
         }
+        app.account.borrow_mut().user =
+            Some(serde_json::from_value(serde_json::json!({"username":"Alex"})).unwrap());
         app.account.borrow_mut().pages.insert(LIKES.into(), page);
         super::populate(&app);
         win.set_default_size(1440, 900);
         let native = app.landing.first_child().unwrap();
         let web = app.landing.last_child().unwrap();
+        fn headings(widget: &gtk::Widget, output: &mut Vec<String>) {
+            if let Some(label) = widget.downcast_ref::<gtk::Label>()
+                && label.has_css_class("section-title")
+            {
+                output.push(label.text().to_string());
+            }
+            for child in std::iter::successors(widget.first_child(), |c| c.next_sibling()) {
+                headings(&child, output);
+            }
+        }
         let generation = app.player.generation_id();
         glib::MainContext::default().block_on(async {
             let pause = || glib::timeout_future(std::time::Duration::from_millis(330));
@@ -561,6 +581,15 @@ fn discover_window() {
                 pause().await;
                 let is_web = matches!(style, "classic" | "sc-dark");
                 assert_eq!(web.is_mapped(), is_web);
+                let mut titles = vec![];
+                let columns = native.next_sibling().unwrap();
+                headings(if is_web { &web } else { &columns }, &mut titles);
+                for name in ["More of what you like", "Mixed for Alex"] {
+                    assert_eq!(
+                        titles.iter().filter(|title| title.as_str() == name).count(),
+                        1
+                    );
+                }
                 assert_eq!(native.is_mapped(), !is_web && style != "minimal");
                 assert_eq!(app.player.generation_id(), generation);
                 let current = web.first_child().unwrap();
@@ -570,6 +599,10 @@ fn discover_window() {
                 app.settings.set_visible(false);
                 assert!(!web.is_visible() && !native.is_visible());
                 assert!(web.prev_sibling().unwrap().is_visible());
+                assert!(!columns.is_visible());
+                let mut public = vec![];
+                headings(&web.prev_sibling().unwrap(), &mut public);
+                assert!(!public.iter().any(|name| name.contains("Alex")));
                 app.player.prefs.borrow_mut().streamer = false;
                 app.settings.set_visible(true);
                 assert_eq!(web.is_visible(), is_web);

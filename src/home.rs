@@ -243,7 +243,20 @@ fn mix_cover(app: &App, mix: Option<&mixes::Mix>, slot: usize, size: i32) -> gtk
 
 pub fn populate(app: &Rc<App>) {
     clear(&app.landing);
-    let personal = Rc::new(app.personal_mixes());
+    let username = app
+        .account
+        .borrow()
+        .user
+        .as_ref()
+        .map(|u| u.username.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let (tailored, personal): (Vec<_>, Vec<_>) = app
+        .personal_mixes()
+        .into_iter()
+        .partition(|m| username.is_some() && m.for_profile());
+    let tailored = Rc::new(tailored);
+    let similar = Rc::new(app.more_like_yours());
+    let personal = Rc::new(personal);
     let offline = personal.first().is_some_and(|m| m.is_local());
     let card_count = if personal.is_empty() {
         6
@@ -391,6 +404,21 @@ pub fn populate(app: &Rc<App>) {
     rail.set_size_request(252, -1);
     columns.append(&rail);
     app.landing.append(&columns);
+    let recommendations = glib::clone!(
+        #[weak]
+        app,
+        move |main: &gtk::Box| {
+            if !similar.is_empty() {
+                webhome::mixed(&app, main, "More of what you like", &similar, 0);
+            }
+            if let Some(name) = &username
+                && !tailored.is_empty()
+            {
+                webhome::mixed(&app, main, &format!("Mixed for {name}"), &tailored, 0);
+            }
+        }
+    );
+    recommendations(&main);
     let heading = row(10);
     let title = label(
         if offline {
@@ -512,7 +540,7 @@ pub fn populate(app: &Rc<App>) {
             columns.set_visible(!private && !soundcloud);
             rail.set_visible(!w.has_css_class("minimal") && !compact);
             if !private && soundcloud && web.first_child().is_none() {
-                webhome::populate(&app, &web, &webside, &personal);
+                webhome::populate(&app, &web, &webside, &personal, &recommendations);
             }
             webside.set_visible(!compact);
             web.set_visible(!private && soundcloud);
