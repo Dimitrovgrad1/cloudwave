@@ -3,6 +3,7 @@ pub mod cloud;
 #[path = "vault.rs"]
 mod vault;
 use crate::authlog;
+use crate::network::Dispatch;
 use std::io::Read;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -432,13 +433,13 @@ impl Session {
     fn exchange(&self, params: &[(&str, &str)]) -> Result<Response, String> {
         // The loopback listener is consumed once. Neither HTTP nor application retries an exchange.
         let request = self.exchange_request(params)?;
-        self.http.execute(request).map_err(|e| {
+        crate::network::execute(&self.http, request).map_err(|e| {
             let stage = if self.entry.relay.is_some() {
                 "Ошибка сервера авторизации CloudWave"
             } else {
                 "Ошибка обмена токена SoundCloud"
             };
-            let reason = if e.is_timeout() {
+            let reason = if e.kind() == std::io::ErrorKind::TimedOut {
                 "истекло время ожидания"
             } else {
                 "соединение не установлено"
@@ -506,6 +507,13 @@ impl Session {
         } else {
             Some(match status {
                 Some(401) => "Пользовательская авторизация отклонена",
+                Some(403)
+                    if result
+                        .as_ref()
+                        .is_err_and(|e| e.contains(crate::network::REGION)) =>
+                {
+                    crate::network::REGION
+                }
                 Some(403) => "Доступ к /me запрещён",
                 Some(429) => "Лимит запросов профиля",
                 Some(200) => "Некорректный профиль",
@@ -545,7 +553,7 @@ impl Session {
             self.http
                 .post("https://api.soundcloud.com/disconnect")
                 .header(AUTHORIZATION, auth)
-                .send()
+                .transmit()
                 .is_ok_and(|r| r.status().is_success())
         } else {
             false
@@ -717,7 +725,7 @@ impl Session {
         let response = self.http.post("https://api.soundcloud.com/playlists")
             .header(AUTHORIZATION,auth)
             .json(&serde_json::json!({"playlist":{"title":title,"sharing":"private","tracks":tracks}}))
-            .send().map_err(network_error)?;
+            .transmit().map_err(network_error)?;
         if response.status().is_success() {
             Ok(())
         } else {
@@ -768,7 +776,7 @@ impl Session {
                 .get(url.clone())
                 .header(AUTHORIZATION, auth)
                 .header(ACCEPT, "application/json")
-                .send()
+                .transmit()
                 .map_err(network_error)?;
             if response.status() != StatusCode::UNAUTHORIZED
                 || attempt == 1
@@ -829,6 +837,12 @@ impl Session {
             response.status(),
             StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
         ) {
+            if crate::network::country_blocked(response) {
+                return Err(format!(
+                    "SoundCloud /streams (HTTP 403) · {}",
+                    crate::network::REGION
+                ));
+            }
             return Err(UNAVAILABLE.into());
         }
         let streams: Streams = decode(response)?;
@@ -901,7 +915,7 @@ impl Session {
                         Some(&self.entry.credentials.secret),
                     )
                     .form(&[("grant_type", "client_credentials")])
-                    .send()
+                    .transmit()
                     .map_err(network_error)?;
                 decode(response)?
             }
@@ -945,8 +959,8 @@ fn resolve_stream(
     Err(INVALID_STREAM.into())
 }
 
-fn network_error(error: reqwest::Error) -> String {
-    if error.is_timeout() {
+fn network_error(error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::TimedOut {
         "SoundCloud не ответил вовремя. Попробуй ещё раз.".into()
     } else {
         "Не удалось связаться с SoundCloud. Проверь подключение к интернету.".into()
@@ -1071,7 +1085,13 @@ fn decode_at<T: DeserializeOwned>(response: Response, stage: &str) -> Result<T, 
         }
         StatusCode::BAD_REQUEST => "запрос отклонён. Проверь параметры входа.",
         StatusCode::UNAUTHORIZED => "авторизация отклонена. Повтори вход.",
-        StatusCode::FORBIDDEN => "доступ запрещён.",
+        StatusCode::FORBIDDEN => {
+            if crate::network::country_blocked(response) {
+                crate::network::REGION
+            } else {
+                "доступ запрещён."
+            }
+        }
         StatusCode::TOO_MANY_REQUESTS => "превышен лимит запросов. Попробуй позже.",
         _ => "запрос не выполнен.",
     };
@@ -1154,7 +1174,11 @@ pub fn fetch_cdn(url: Url, waveform: bool) -> Option<Vec<u8>> {
                 .ok()
         })
         .as_ref()?;
-    let response = http.get(url).send().ok()?;
+    let response = http
+        .get(url)
+        .timeout(Duration::from_secs(8))
+        .transmit()
+        .ok()?;
     let media_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)?

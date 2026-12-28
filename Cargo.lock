@@ -221,14 +221,18 @@ dependencies = [
 
 [[package]]
 name = "cloudwave"
-version = "0.6.1"
+version = "0.6.2-beta.1"
 dependencies = [
  "base64 0.22.1",
  "flate2",
  "global-hotkey",
  "gtk4",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libloading 0.8.9",
  "libmpv2",
+ "libmpv2-sys",
  "raw-window-handle",
  "reqwest",
  "ring",
@@ -236,10 +240,14 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "socket2",
  "souvlaki",
  "tar",
  "tokio",
+ "tokio-rustls",
+ "tower-service",
  "tray-icon",
+ "webpki-roots",
  "windows-sys 0.61.2",
  "winresource",
  "wry",

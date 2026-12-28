@@ -63,7 +63,14 @@ fn cache(
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .ok()?;
-        let r = client.get(link).send().ok()?.error_for_status().ok()?;
+        use crate::network::Dispatch;
+        let r = client
+            .get(link)
+            .timeout(std::time::Duration::from_secs(120))
+            .transmit()
+            .ok()?
+            .error_for_status()
+            .ok()?;
         if !r.status().is_success() {
             return None;
         }

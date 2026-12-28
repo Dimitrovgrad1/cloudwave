@@ -36,9 +36,12 @@ cargo test
 - Перед выпуском проверить версию Cargo.toml и Cargo.lock, затем примечания в packaging/notes. Схема latest.json в packaging/release.py должна соответствовать src/updater.rs. Дистрибутивы и файлы авторизации должны оставаться вне Git.
 
 
-## Вход и сеть 0.6.1
+## Вход и сеть 0.6.2-beta.1
 
 - browser.rs и account/login_browser.rs открывают внешний браузер. oauth.rs принимает только один запрос с верным state. Страница сообщает об успехе после /me. Не повторять POST обмена. При отказе /me сохранять возможность повтора профиля.
 - authlog.rs использует UUID попытки и только фиксированные подписи. Запрещено записывать тела OAuth, URL или значения токенов. vault.rs использует Secret Service либо Credential Manager с DPAPI. При сбое защищённого хранилища сеанс остаётся в памяти.
-- network.rs и network/ ограничивают встроенное подключение публичными адресами SoundCloud и CDN. Проверка TLS остаётся у браузера, reqwest и libmpv. Сервер обмена, localhost и обновления не входят в этот список.
+- network.rs и network/ ограничивают встроенное подключение публичными адресами SoundCloud и CDN. Для API и HLS используй network::Dispatch::transmit с проверкой TLS. Не запускай прокси и PAC. Сервер обмена, localhost и обновления не входят в этот список.
 - Реальные аккаунты и выкладка auth/ требуют отдельного согласования. Проверяй mock-сервер через node auth/test.mjs. Проверка связности cargo test soundcloud_connection_probe -- --ignored выполняет только HEAD без авторизации.
+- network/transport.rs выбирает проверенное TLS-соединение до отправки HTTP. Проверка soundcloud_diagnostics_probe запрашивает /me без токена. В Linux переменная CLOUDWAVE_TEST_INTERFACE ограничивает сетевые пробы выбранным интерфейсом только в тестовой сборке.
+- network/hostlist.rs дополняет только подтверждённый пользовательский список существующего zapret. Тесты должны работать на временных файлах. Не запускать сторонние скрипты.
+- player/direct.rs передаёт HLS в libmpv через stream_cb_add_ro. Проверка cargo test synthetic_hls_playback -- --ignored использует синтетическую тишину и ffmpeg.

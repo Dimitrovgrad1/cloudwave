@@ -215,7 +215,7 @@ impl Session {
         };
         let res = req
             .header(AUTHORIZATION, auth)
-            .send()
+            .transmit()
             .map_err(network_error)?;
         if res.status().is_success() {
             Ok(())
@@ -352,7 +352,7 @@ impl Session {
         if let Some(data) = body {
             req = req.json(&data)
         }
-        let response = req.send().map_err(network_error)?;
+        let response = req.transmit().map_err(network_error)?;
         if !response.status().is_success() {
             return Err(format!("SoundCloud · {}", response.status()));
         }

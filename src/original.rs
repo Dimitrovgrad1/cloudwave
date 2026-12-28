@@ -4,20 +4,6 @@ use super::*;
 mod navigation;
 
 const SITE: &str = "https://soundcloud.com/discover";
-// Consent and verification assets are not part of the SoundCloud network.
-// The local CONNECT listener intentionally rejects unrelated hosts.
-const DIRECT_ASSETS: &str = "cdn.cookielaw.org;*.onetrust.com;*.datadome.co;*.captcha-delivery.com;challenges.cloudflare.com;www.google.com;www.gstatic.com;www.recaptcha.net;*.hcaptcha.com";
-
-fn web_proxy(endpoint: &str) -> Option<String> {
-    // Only the app's local listener may become a browser argument. Never
-    // forward a manually entered proxy URI, credentials or command-line flags.
-    let port = endpoint
-        .strip_prefix("http://127.0.0.1:")?
-        .trim_end_matches('/')
-        .parse::<u16>()
-        .ok()?;
-    (port != 0).then(|| format!("http://127.0.0.1:{port}"))
-}
 
 fn allowed(uri: &str) -> bool {
     navigation::destination(uri, false) == navigation::Destination::InApp
@@ -132,11 +118,11 @@ fn open_page(app: &Rc<App>, url: &'static str) {
             native.set_visible(true);
         }
     ));
-    let endpoint = crate::network::automatic_endpoint().and_then(web_proxy);
-    if let Err(message) = embed(&window, &page, &reload, endpoint.as_deref(), url, sender) {
+    let direct = crate::network::direct();
+    if let Err(message) = embed(&window, &page, &reload, direct, url, sender) {
         reload.set_sensitive(false);
         #[cfg(target_os = "linux")]
-        if !cfg!(test) && legacy_webkit(&window, &back, &login, endpoint.as_deref(), url) {
+        if !cfg!(test) && legacy_webkit(&window, &back, &login, direct, url) {
             return;
         }
         let info = gtk::Label::new(Some(message));
@@ -155,7 +141,7 @@ fn legacy_webkit(
     window: &gtk::ApplicationWindow,
     back: &gtk::Button,
     login: &gtk::Button,
-    endpoint: Option<&str>,
+    direct: bool,
     url: &'static str,
 ) -> bool {
     use std::ffi::OsStr;
@@ -169,8 +155,7 @@ fn legacy_webkit(
         &width,
         &height,
         url,
-        endpoint.unwrap_or_default(),
-        DIRECT_ASSETS,
+        if direct { "direct" } else { "system" },
     ];
     let argv: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
     let Ok(child) = gio::Subprocess::newv(&argv, gio::SubprocessFlags::STDERR_SILENCE) else {
@@ -223,7 +208,7 @@ fn embed(
     _: &gtk::ApplicationWindow,
     page: &gtk::Box,
     reload: &gtk::Button,
-    endpoint: Option<&str>,
+    direct: bool,
     url: &'static str,
     sender: navigation::Sender,
 ) -> Result<(), &'static str> {
@@ -274,39 +259,24 @@ fn embed(
             return Err(ERROR);
         }
         let view: gtk::Widget = from_glib_none(ptr);
-        if let Some(endpoint) = endpoint {
+        if direct {
             // WebKitGTK 6 uses a WebKitNetworkSession, distinct from the
             // WebsiteDataManager API of WebKit2GTK 4.1 in the helper.
-            const CUSTOM: i32 = 2; // WEBKIT_NETWORK_PROXY_MODE_CUSTOM
+            const NO_PROXY: i32 = 1; // WEBKIT_NETWORK_PROXY_MODE_NO_PROXY
             const PROXY_ERROR: &str = "Не удалось настроить сеть встроенного окна SoundCloud.";
             let session = lib
                 .get::<GetPtr>(b"webkit_web_view_get_network_session")
-                .map_err(|_| PROXY_ERROR)?;
-            let new_proxy = lib
-                .get::<unsafe extern "C" fn(*const c_char, *const *const c_char) -> Ptr>(
-                    b"webkit_network_proxy_settings_new",
-                )
                 .map_err(|_| PROXY_ERROR)?;
             let set_proxy = lib
                 .get::<unsafe extern "C" fn(Ptr, i32, Ptr)>(
                     b"webkit_network_session_set_proxy_settings",
                 )
                 .map_err(|_| PROXY_ERROR)?;
-            let free_proxy = lib
-                .get::<Action>(b"webkit_network_proxy_settings_free")
-                .map_err(|_| PROXY_ERROR)?;
             let session = session(ptr.cast());
             if session.is_null() {
                 return Err(PROXY_ERROR);
             }
-            let uri = std::ffi::CString::new(endpoint).map_err(|_| PROXY_ERROR)?;
-            let direct = glib::StrV::from(DIRECT_ASSETS.split(';').collect::<Vec<_>>());
-            let proxy = new_proxy(uri.as_ptr(), direct.as_ptr().cast());
-            if proxy.is_null() {
-                return Err(PROXY_ERROR);
-            }
-            set_proxy(session, CUSTOM, proxy);
-            free_proxy(proxy);
+            set_proxy(session, NO_PROXY, std::ptr::null_mut());
         }
         view.set_vexpand(true);
         view.set_hexpand(true);
@@ -366,7 +336,7 @@ fn embed(
     window: &gtk::ApplicationWindow,
     page: &gtk::Box,
     reload: &gtk::Button,
-    endpoint: Option<&str>,
+    direct: bool,
     url: &'static str,
     sender: navigation::Sender,
 ) -> Result<(), &'static str> {
@@ -392,10 +362,8 @@ fn embed(
     page.append(&area);
     let mut context = WebContext::new(Some(glib::user_data_dir().join("cloudwave/site")));
     let mut builder = WebViewBuilder::new_with_web_context(&mut context);
-    if let Some(endpoint) = endpoint {
-        builder = builder.with_additional_browser_args(format!(
-            "--proxy-server={endpoint} --proxy-bypass-list={DIRECT_ASSETS}"
-        ));
+    if direct {
+        builder = builder.with_additional_browser_args("--no-proxy-server");
     }
     let navigation = sender.clone();
     let view = Rc::new(
@@ -431,23 +399,6 @@ fn embed(
         }
     ));
     Ok(())
-}
-
-#[test]
-fn web_proxy_only_accepts_local_ports() {
-    assert_eq!(
-        web_proxy("http://127.0.0.1:3128/").as_deref(),
-        Some("http://127.0.0.1:3128")
-    );
-    for uri in [
-        "http://127.0.0.1:0",
-        "http://127.0.0.1:65536",
-        "http://127.0.0.1:3128 --other-option",
-        "http://127.0.0.1:3128@outside.example",
-        "http://outside.example:3128",
-    ] {
-        assert!(web_proxy(uri).is_none());
-    }
 }
 
 #[test]
@@ -517,7 +468,15 @@ fn embedded_window() {
 #[ignore = "GTK 3, PyGObject, WebKit2GTK 4.1 и графическая сессия"]
 fn legacy_site_helper() {
     let status = std::process::Command::new("python3")
-        .args(["-I", "-c", include_str!("site.py"), "960", "620", "test"])
+        .args([
+            "-I",
+            "-c",
+            include_str!("site.py"),
+            "960",
+            "620",
+            "test",
+            "direct",
+        ])
         .status()
         .unwrap();
     assert!(status.success());

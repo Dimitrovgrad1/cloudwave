@@ -1,10 +1,13 @@
-//! Application-scoped routing. No system proxy, credentials, or TLS termination.
+//! SoundCloud traffic uses authenticated direct HTTPS. No CONNECT server or PAC.
 use super::*;
+use reqwest::blocking::{Client, Request, RequestBuilder, Response};
+use std::io;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 mod dns;
-mod tunnel;
+mod hostlist;
+mod transport;
 
 const DOMAINS: [&str; 3] = ["soundcloud.com", "sndcdn.com", "soundcloud.cloud"];
 
@@ -15,88 +18,120 @@ fn permitted(host: &str) -> bool {
             .any(|d| host == *d || host.strip_suffix(d).is_some_and(|s| s.ends_with('.')))
 }
 
-fn validate(s: &str) -> Option<Url> {
-    let u = Url::parse(s.trim()).ok()?;
-    (u.scheme() == "http"
-        && u.host_str().is_some()
-        && u.username().is_empty()
-        && u.password().is_none()
-        && u.query().is_none()
-        && u.fragment().is_none()
-        && u.path() == "/")
-        .then_some(u)
-}
-
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Route {
-    Auto,
+    Direct,
     System,
-    Manual(Url),
 }
 
 impl Route {
     fn parse(value: &str) -> Self {
         match value.trim() {
-            "" | "auto" => Self::Auto,
             "system" => Self::System,
-            other => validate(other).map(Self::Manual).unwrap_or(Self::System),
+            _ => Self::Direct,
         }
     }
 
     fn saved() -> Self {
         if cfg!(test) {
-            return Self::System;
+            return Self::Direct;
         }
+        // Preserve the user's explicit system mode. Never load a legacy proxy URL.
         Self::parse(&std::fs::read_to_string(settings::dir().join("proxy")).unwrap_or_default())
     }
 }
 
-fn current() -> &'static Route {
+pub fn direct() -> bool {
     static ROUTE: OnceLock<Route> = OnceLock::new();
-    ROUTE.get_or_init(Route::saved)
+    *ROUTE.get_or_init(Route::saved) == Route::Direct
 }
 
-pub fn automatic_endpoint() -> Option<&'static str> {
-    static LOCAL: OnceLock<Option<String>> = OnceLock::new();
-    if *current() != Route::Auto {
-        return None;
-    }
-    LOCAL.get_or_init(|| tunnel::start().ok()).as_deref()
-}
-
-pub fn endpoint() -> Option<&'static str> {
-    match current() {
-        Route::Manual(url) => Some(url.as_str()),
-        _ => automatic_endpoint(),
-    }
-}
-
-fn routed(url: &Url) -> bool {
-    url.scheme() == "https" && url.port().is_none() && url.host_str().is_some_and(permitted)
-}
-
-fn through(address: &str) -> reqwest::blocking::ClientBuilder {
-    let address = address.to_owned();
-    reqwest::blocking::Client::builder().proxy(reqwest::Proxy::custom(move |url| {
-        routed(url).then(|| address.clone())
-    }))
+pub(crate) fn routed(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.host_str().is_some_and(permitted)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
 }
 
 pub fn client() -> reqwest::blocking::ClientBuilder {
-    if let Some(address) = automatic_endpoint() {
-        return through(address);
-    }
-    let c = reqwest::blocking::Client::builder();
-    match endpoint().and_then(|u| reqwest::Proxy::https(u).ok()) {
-        Some(p) => c.proxy(p),
-        None => c,
+    let c = Client::builder();
+    if direct() { c.no_proxy() } else { c }
+}
+
+fn io_error(e: reqwest::Error) -> io::Error {
+    if e.is_timeout() {
+        io::ErrorKind::TimedOut.into()
+    } else {
+        io::ErrorKind::ConnectionAborted.into()
     }
 }
 
-// HEAD checks validate HTTP/TLS reachability only. Never send account data.
+// Request creation stays in reqwest. Never resubmit a failed POST or
+// automatically follow a redirect with the original credentials.
+pub fn execute(http: &Client, request: Request) -> io::Result<Response> {
+    if direct() && routed(request.url()) {
+        transport::execute(request)
+    } else {
+        http.execute(request).map_err(io_error)
+    }
+}
+
+pub trait Dispatch {
+    fn transmit(self) -> io::Result<Response>;
+}
+
+impl Dispatch for RequestBuilder {
+    fn transmit(self) -> io::Result<Response> {
+        let (http, request) = self.build_split();
+        execute(&http, request.map_err(io_error)?)
+    }
+}
+
+pub const REGION: &str = "CloudFront запрещает доступ к SoundCloud из страны текущего IP. Повторный вход не снимет ограничение.";
+
+// CloudFront also uses 403 for unrelated policy errors. Report a country
+// restriction only for its explicit reply, never expose arbitrary response text.
+pub fn country_blocked(response: Response) -> bool {
+    use std::io::Read;
+    if response.status() != reqwest::StatusCode::FORBIDDEN
+        || !response
+            .headers()
+            .get(reqwest::header::SERVER)
+            .is_some_and(|s| s.as_bytes().eq_ignore_ascii_case(b"CloudFront"))
+    {
+        return false;
+    }
+    let mut buffer = Vec::new();
+    response.take(8192).read_to_end(&mut buffer).is_ok()
+        && String::from_utf8_lossy(&buffer)
+            .to_ascii_lowercase()
+            .contains("distribution is configured to block access from your country")
+}
+
+fn status(result: io::Result<Response>, api: bool) -> String {
+    match result {
+        Ok(response) => {
+            let code = response.status().as_u16();
+            if api && code == 403 && country_blocked(response) {
+                return format!("HTTP 403 · {REGION}");
+            }
+            if api && code == 401 {
+                return "HTTP 401 · сервер запросил вход".into();
+            }
+            format!("HTTP {code}")
+        }
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => "таймаут".into(),
+        Err(_) => "нет связи".into(),
+    }
+}
+
+// Probe /me with no credentials. The ordinary answer is a 401 challenge,
+// whereas a regional denial occurs before the request reaches the API.
 fn diagnose() -> String {
     let Ok(http) = client()
-        .timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(9))
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("CloudWave/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -104,104 +139,75 @@ fn diagnose() -> String {
         return "Не удалось создать клиент.".into();
     };
     let targets = [
+        ("API /me", "api.soundcloud.com"),
+        ("Сайт", "soundcloud.com"),
         ("Вход", "secure.soundcloud.com"),
-        ("API", "api.soundcloud.com"),
         ("Обложки", "i1.sndcdn.com"),
         ("Аудио", "playback.media-streaming.soundcloud.cloud"),
     ];
     let reports = std::thread::scope(|scope| {
-        let http = &http;
         targets
             .map(|(name, host)| {
+                let http = &http;
                 scope.spawn(move || {
-                    let code = match http.head(format!("https://{host}/")).send() {
-                        Ok(response) => format!("HTTP {}", response.status().as_u16()),
-                        Err(e) if e.is_timeout() => "таймаут".into(),
-                        Err(_) => "нет связи".into(),
+                    let api = host == "api.soundcloud.com";
+                    let request = if api {
+                        http.get("https://api.soundcloud.com/me")
+                            .header(reqwest::header::ACCEPT, "application/json")
+                    } else {
+                        http.head(format!("https://{host}/"))
                     };
+                    let code = status(request.timeout(Duration::from_secs(9)).transmit(), api);
                     format!("{name} · {code}")
                 })
             })
             .map(|task| task.join().unwrap_or_default())
     });
+    let mode = if direct() {
+        "Напрямую"
+    } else {
+        "Как в системе"
+    };
     format!(
-        "{}\nКод HTTP означает, что сервер ответил. Проверка не выполняет вход.",
-        reports.join("   ")
+        "{mode} · проверка без токена и воспроизведения\n{}\nКод ответа на корневой адрес не показывает доступность отдельного трека.",
+        reports.join("\n")
     )
 }
 
 pub fn panel(body: &gtk::Box) {
     body.append(&label("Сеть SoundCloud", "section-title"));
-    let saved = Route::saved();
-    let mode = gtk::DropDown::from_strings(&[
-        "Автоматически · без VPN",
-        "Как в системе",
-        "Свой HTTP CONNECT-прокси",
-    ]);
-    mode.set_selected(match saved {
-        Route::Auto => 0,
-        Route::System => 1,
-        Route::Manual(_) => 2,
-    });
-    let field = gtk::Entry::builder()
-        .hexpand(true)
-        .placeholder_text("http://адрес:порт")
-        .text(if let Route::Manual(u) = &saved {
-            u.as_str()
-        } else {
-            ""
-        })
-        .visible(mode.selected() == 2)
-        .build();
+    let mode = gtk::DropDown::from_strings(&["Напрямую · без прокси", "Как в системе"]);
+    mode.set_selected(u32::from(Route::saved() == Route::System));
     let info = label(
-        "В авторежиме CloudWave подключается к SoundCloud сам. При недоступности адреса может запросить IP у Cloudflare по HTTPS. Доступность зависит от сети.",
+        "В прямом режиме CloudWave сам выбирает соединение с SoundCloud. Если обычный DNS не отвечает или сервер недоступен, приложение может запросить IP у Cloudflare по HTTPS.",
         "subtitle",
     );
-    mode.connect_selected_notify(glib::clone!(
-        #[weak]
-        field,
-        #[weak]
-        info,
-        move |m| {
-            field.set_visible(m.selected() == 2);
-            info.set_label(match m.selected() {
-                1 => "Сетевые параметры по умолчанию. Изменения вступят в силу после перезапуска.",
-                2 => {
-                    "Укажи доверенный адрес без пароля. Изменения вступят в силу после перезапуска."
-                }
-                _ => "Автоподключение без ручного ввода. Резервный DNS — Cloudflare по HTTPS.",
-            });
-        }
-    ));
+    info.set_wrap(true);
     let line = row(8);
     let save = gtk::Button::with_label("Сохранить");
     let test = gtk::Button::with_label("Проверить подключение");
     line.append(&save);
     line.append(&test);
     let result = label("", "subtitle");
+    result.set_wrap(true);
     body.append(&mode);
     body.append(&info);
-    body.append(&field);
     body.append(&line);
     body.append(&result);
-    if *current() == Route::Auto && automatic_endpoint().is_none() {
-        result.set_label("Локальная служба недоступна. Используется обычное подключение.");
-    }
+    hostlist::controls(body);
     save.connect_clicked(glib::clone!(
         #[weak]
         result,
         move |_| {
-            let text = field.text();
-            let value = match mode.selected() {
-                0 => "auto",
-                1 => "system",
-                _ if validate(&text).is_some() => text.trim(),
-                _ => return result.set_label("Проверь адрес HTTP-прокси."),
+            let value = if mode.selected() == 0 {
+                "direct"
+            } else {
+                "system"
             };
             result.set_label(
                 if !settings::save(settings::dir().join("proxy"), value.as_bytes()) {
                     "Не удалось сохранить."
-                } else if &Route::parse(value) == current() {
+                } else if (mode.selected() == 0) == direct() {
                     "Сохранено."
                 } else {
                     "Сохранено. Перезапусти CloudWave."
@@ -231,21 +237,17 @@ pub fn panel(body: &gtk::Box) {
 }
 
 #[test]
-fn no_proxy_secrets() {
-    assert_eq!(Route::parse(""), Route::Auto);
-    assert_eq!(Route::parse("system"), Route::System);
-    assert!(matches!(
-        Route::parse("http://localhost:3128"),
-        Route::Manual(_)
-    ));
-    for s in [
+fn no_legacy_proxy() {
+    for old in [
+        "",
+        "auto",
+        "direct",
+        "http://localhost:3128",
         "http://user:pass@localhost",
-        "http://host/?key=value",
-        "http://foo/bar",
-        "file:///tmp",
     ] {
-        assert!(validate(s).is_none());
+        assert_eq!(Route::parse(old), Route::Direct);
     }
+    assert_eq!(Route::parse("system"), Route::System);
 }
 
 #[test]
@@ -260,6 +262,8 @@ fn only_soundcloud_https() {
     }
     for s in [
         "http://api.soundcloud.com",
+        "https://u@api.soundcloud.com/",
+        "https://api.soundcloud.com/#anything",
         "https://notsoundcloud.com",
         "https://api.soundcloud.com.bad.org",
         "https://api.soundcloud.com:8443",
@@ -269,5 +273,34 @@ fn only_soundcloud_https() {
         "https://alasca.89-125-234-128.sslip.io/token",
     ] {
         assert!(!routed(&Url::parse(s).unwrap()));
+    }
+}
+
+#[test]
+#[ignore = "Проверка соединения через GET /me без токена и HEAD, без аудио"]
+fn soundcloud_diagnostics_probe() {
+    let report = diagnose();
+    eprintln!("{report}");
+    assert!(report.contains("API /me · HTTP"));
+    assert!(!report.contains("https://"));
+}
+
+#[test]
+fn country_error_requires_explicit_provider_message() {
+    let signature = "The Amazon CloudFront distribution is configured to block access from your country. private stuff";
+    for (code, server, text, expected) in [
+        (403, "CloudFront", signature, true),
+        (403, "CloudFront", "Access Denied", false),
+        (403, "other", signature, false),
+        (401, "CloudFront", signature, false),
+    ] {
+        let r = hyper::Response::builder()
+            .status(code)
+            .header("server", server)
+            .body(text)
+            .unwrap();
+        let message = status(Ok(r.into()), true);
+        assert_eq!(message.contains(REGION), expected);
+        assert!(!message.contains("private"));
     }
 }

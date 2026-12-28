@@ -1,3 +1,4 @@
+mod direct;
 #[cfg(target_os = "linux")]
 #[path = "mpris.rs"]
 pub mod mpris;
@@ -61,7 +62,8 @@ pub struct Player {
     pub(super) engine: Option<Rc<Mpv>>,
     active: RefCell<Option<Rc<Mpv>>>,
     warm: RefCell<Vec<Warm>>,
-    appended: RefCell<Option<(Song, bool)>>,
+    source: RefCell<Option<Arc<direct::Source>>>,
+    appended: RefCell<Option<(Song, bool, Arc<direct::Source>)>>,
     pub prefs: RefCell<crate::settings::Settings>,
     pub profile: RefCell<std::path::PathBuf>,
     pub visual: Cell<bool>,
@@ -98,7 +100,7 @@ fn scale(max: f64) -> gtk::Scale {
 }
 
 fn engine() -> Option<Mpv> {
-    Mpv::with_initializer(|init| {
+    let mpv = Mpv::with_initializer(|init| {
         init.set_option("video", "no")?;
         init.set_option("ytdl", "no")?;
         init.set_option("load-scripts", "no")?;
@@ -117,14 +119,13 @@ fn engine() -> Option<Mpv> {
                 init.set_option("tls-ca-file", path)?;
             }
         }
-        if let Some(proxy) = crate::network::endpoint() {
-            init.set_option("http-proxy", proxy)?;
-        }
         #[cfg(test)]
         init.set_option("ao", "null")?;
         Ok(())
     })
-    .ok()
+    .ok()?;
+    direct::install(&mpv);
+    Some(mpv)
 }
 
 impl Player {
@@ -261,6 +262,7 @@ impl Player {
             active: Default::default(),
             warm: Default::default(),
             appended: Default::default(),
+            source: Default::default(),
             prefs: RefCell::new(crate::settings::Settings::read()),
             profile: RefCell::new(glib::user_data_dir().join("cloudwave")),
             visual: Cell::new(false),
@@ -599,6 +601,7 @@ impl Player {
         if let Some(engine) = self.audio() {
             let _ = engine.command("stop", &[]);
         }
+        self.source.take();
         self.show_playing(false);
         self.loaded.set(false);
         self.toggle.set_sensitive(false);
@@ -731,6 +734,20 @@ impl Player {
                 Ok(Err(message)) => return player.set_status(&message),
                 Err(_) => return player.set_status("Не удалось получить поток."),
             };
+            let source = if url.scheme() == "https" && crate::network::direct() {
+                let ready = gio::spawn_blocking(move || direct::Source::prepare(url)).await;
+                if player.generation_id() != generation {
+                    return;
+                }
+                match ready {
+                    Ok(Ok(source)) => source,
+                    _ if can_retry && player.retry_mp3() => return,
+                    Ok(Err(message)) => return player.set_status(message),
+                    Err(_) => return player.set_status("Не удалось открыть аудио."),
+                }
+            } else {
+                direct::Source::native(url)
+            };
             let Some(engine) = player.audio() else {
                 crate::system::event("Ошибка запуска libmpv");
                 return player.set_status("Не удалось запустить libmpv.");
@@ -745,7 +762,7 @@ impl Player {
             let _ = engine.set_property("volume", player.volume.value());
             if engine.set_property("pause", false).is_err()
                 || engine
-                    .command("loadfile", &[url.as_str(), "replace"])
+                    .command("loadfile", &[source.path(), "replace"])
                     .is_err()
             {
                 if can_retry && player.retry_mp3() {
@@ -753,6 +770,7 @@ impl Player {
                 }
                 return player.set_status("Не удалось запустить поток.");
             }
+            player.source.replace(Some(source));
             player.toggle.set_sensitive(false);
             glib::timeout_add_local(Duration::from_millis(80), move || {
                 let Some(player) = weak.upgrade() else {
@@ -801,19 +819,17 @@ impl Player {
                 }
                 Ok(Event::EndFile(mpv_end_file_reason::Eof | mpv_end_file_reason::Error))
                 | Err(_) => {
-                    if can_retry
-                        && matches!(
-                            event,
-                            Err(_) | Ok(Event::EndFile(mpv_end_file_reason::Error))
-                        )
-                        && self.retry_mp3()
-                    {
+                    // A read error can surface as EOF from a custom mpv stream.
+                    let eof = matches!(event, Ok(Event::EndFile(mpv_end_file_reason::Eof)))
+                        && !self.source.borrow().as_ref().is_some_and(|s| s.failed());
+                    if can_retry && !eof && self.retry_mp3() {
                         return glib::ControlFlow::Break;
                     }
-                    if matches!(event, Ok(Event::EndFile(mpv_end_file_reason::Eof))) {
-                        if let Some((song, retry)) = self.appended.take()
+                    if eof {
+                        if let Some((song, retry, source)) = self.appended.take()
                             && self.next_is(&song)
                         {
+                            self.source.replace(Some(source));
                             self.adopt(song, retry, false);
                             return glib::ControlFlow::Break;
                         }
@@ -826,24 +842,25 @@ impl Player {
                             return glib::ControlFlow::Break;
                         }
                     }
+                    self.source.take();
                     self.show_playing(false);
                     self.loaded.set(false);
                     self.toggle.set_sensitive(true);
                     self.seek.set_sensitive(false);
-                    self.set_status(
-                        if matches!(event, Ok(Event::EndFile(mpv_end_file_reason::Eof))) {
-                            "Трек завершён"
-                        } else {
-                            "Ошибка потока. Нажми ▶ для повтора."
-                        },
-                    );
+                    self.set_status(if eof {
+                        "Трек завершён"
+                    } else {
+                        "Ошибка потока. Нажми ▶ для повтора."
+                    });
                     return glib::ControlFlow::Break;
                 }
                 _ => {}
             }
         }
         if self.loaded.get() {
-            if let Ok(duration) = engine.get_property::<f64>("duration")
+            let manifest_duration = self.source.borrow().as_ref().and_then(|s| s.duration);
+            if let Some(duration) =
+                manifest_duration.or_else(|| engine.get_property::<f64>("duration").ok())
                 && duration > 0.0
                 && (duration != self.seek.adjustment().upper() || !self.seek.is_sensitive())
             {
@@ -871,7 +888,7 @@ impl Player {
 
 struct Warm {
     song: Song,
-    url: reqwest::Url,
+    source: Arc<direct::Source>,
     retry: bool,
     mpv: Rc<Mpv>,
 }
@@ -908,7 +925,7 @@ impl Player {
                 let cache = crate::offline::path(&p.profile.borrow(), &song.url);
                 let session = p.session.clone();
                 let guard = active.clone();
-                let Ok(Some((song, url, retry, m))) = gio::spawn_blocking(move || {
+                let Ok(Some((song, source, retry, m))) = gio::spawn_blocking(move || {
                     let (song, url, retry) = if song.url.scheme() == "file" {
                         (song.clone(), song.url, false)
                     } else if cache.is_file() {
@@ -925,10 +942,14 @@ impl Player {
                         return None;
                     }
                     let m = engine()?;
+                    let source = direct::Source::prepare(url).ok()?;
+                    if guard.load(Ordering::Relaxed) != generation {
+                        return None;
+                    }
                     m.set_property("pause", true).ok()?;
                     m.set_property("demuxer-max-bytes", "4MiB").ok()?;
-                    m.command("loadfile", &[url.as_str(), "replace"]).ok()?;
-                    Some((song, url, retry, m))
+                    m.command("loadfile", &[source.path(), "replace"]).ok()?;
+                    Some((song, source, retry, m))
                 })
                 .await
                 else {
@@ -939,7 +960,7 @@ impl Player {
                 }
                 p.warm.borrow_mut().push(Warm {
                     song,
-                    url,
+                    source,
                     retry,
                     mpv: Rc::new(m),
                 });
@@ -999,6 +1020,7 @@ impl Player {
         }
         self.toggle.set_sensitive(false);
         self.active.replace(Some(m.clone()));
+        let previous = self.source.replace(Some(w.source));
         self.adopt(w.song, w.retry, fade == 0.);
         if fade == 0. {
             let _ = old.command("stop", &[]);
@@ -1007,6 +1029,7 @@ impl Player {
         let weak = Rc::downgrade(self);
         let gen_id = self.generation_id();
         glib::timeout_add_local(Duration::from_millis(30), move || {
+            let _keep_alive = &previous;
             if let Some(p) = weak.upgrade().filter(|p| p.generation_id() == gen_id) {
                 let _ = old.set_property("pause", p.loaded.get() && !p.playing.get());
                 let t = (m.get_property::<f64>("time-pos").unwrap_or(0.) / fade).clamp(0., 1.);
@@ -1024,7 +1047,7 @@ impl Player {
     }
     fn boundary(self: &Rc<Self>, m: &Mpv, pos: f64) -> bool {
         let prefs = self.prefs.borrow().clone();
-        if let Some((s, _)) = self.appended.borrow().as_ref()
+        if let Some((s, _, _)) = self.appended.borrow().as_ref()
             && (!self.next_is(s) || prefs.fade > 0 || !prefs.gapless)
         {
             let _ = m.command("playlist-clear", &[]);
@@ -1052,9 +1075,10 @@ impl Player {
         }
         if prefs.gapless
             && let Some(w) = self.warm.borrow().iter().find(|w| w.song.url == song.url)
-            && m.command("loadfile", &[w.url.as_str(), "append"]).is_ok()
+            && m.command("loadfile", &[w.source.path(), "append"]).is_ok()
         {
-            self.appended.replace(Some((w.song.clone(), w.retry)));
+            self.appended
+                .replace(Some((w.song.clone(), w.retry, w.source.clone())));
         }
         false
     }

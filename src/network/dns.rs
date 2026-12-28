@@ -150,7 +150,13 @@ fn resolver() -> Option<&'static Client> {
                 "[2606:4700:4700::1001]:443",
             ]
             .map(|addr| addr.parse().expect("static resolver address"));
-            Client::builder()
+            let builder = Client::builder();
+            #[cfg(all(test, target_os = "linux"))]
+            let builder = match std::env::var("CLOUDWAVE_TEST_INTERFACE") {
+                Ok(device) => builder.interface(&device),
+                Err(_) => builder,
+            };
+            builder
                 .https_only(true)
                 .no_proxy()
                 .resolve_to_addrs("cloudflare-dns.com", &addrs)

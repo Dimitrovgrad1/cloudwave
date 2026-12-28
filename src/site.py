@@ -21,10 +21,9 @@ login = Gtk.Button(label="Вход в CloudWave")
 login.set_tooltip_text("Открыть настройки аккаунта CloudWave для входа в системном браузере")
 bar.pack_end(login)
 view = WebKit2.WebView()
-if len(sys.argv) > 4 and sys.argv[4]:
-    proxy = WebKit2.NetworkProxySettings.new(sys.argv[4], sys.argv[5].split(";"))
+if len(sys.argv) > 4 and sys.argv[4] == "direct":
     manager = view.get_context().get_website_data_manager()
-    manager.set_network_proxy_settings(WebKit2.NetworkProxyMode.CUSTOM, proxy)
+    manager.set_network_proxy_settings(WebKit2.NetworkProxyMode.NO_PROXY, None)
 reload = Gtk.Button.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.BUTTON)
 bar.pack_start(reload)
 body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
