@@ -608,6 +608,13 @@ fn discover_window() {
                 design::apply(&win, style);
                 pause().await;
                 if name.ends_with("-narrow") {
+                    // Win32 can report zero allocation until the first frame after present().
+                    for _ in 0..100 {
+                        if win.width() > 0 && win.height() > 0 {
+                            break;
+                        }
+                        glib::timeout_future(std::time::Duration::from_millis(50)).await;
+                    }
                     // GTK may subtract client-side decorations under X11/Xvfb.
                     let (w, h) = (win.width(), win.height());
                     assert!((880..=900).contains(&w) && (580..=600).contains(&h),
