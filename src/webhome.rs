@@ -608,7 +608,10 @@ fn discover_window() {
                 design::apply(&win, style);
                 pause().await;
                 if name.ends_with("-narrow") {
-                    assert_eq!((win.width(), win.height()), (900, 600));
+                    // GTK may subtract client-side decorations under X11/Xvfb.
+                    let (w, h) = (win.width(), win.height());
+                    assert!((880..=900).contains(&w) && (580..=600).contains(&h),
+                        "unexpected narrow window content size: {w}x{h}");
                 }
                 let is_web = matches!(style, "classic" | "sc-dark");
                 assert_eq!(web.is_mapped(), is_web);
