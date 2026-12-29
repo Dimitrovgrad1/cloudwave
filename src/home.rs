@@ -250,12 +250,13 @@ pub fn populate(app: &Rc<App>) {
         .as_ref()
         .map(|u| u.username.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let (tailored, personal): (Vec<_>, Vec<_>) = app
+    let (mut tailored, personal): (Vec<_>, Vec<_>) = app
         .personal_mixes()
         .into_iter()
         .partition(|m| username.is_some() && m.for_profile());
-    let tailored = Rc::new(tailored);
     let similar = Rc::new(app.more_like_yours());
+    mixes::Mix::diversify_covers(&mut tailored, &similar, &app.store);
+    let tailored = Rc::new(tailored);
     let personal = Rc::new(personal);
     let offline = personal.first().is_some_and(|m| m.is_local());
     let card_count = if personal.is_empty() {

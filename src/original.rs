@@ -410,8 +410,11 @@ fn embed(
         window,
         move |area, w, h| {
             if let Some(bounds) = area.compute_bounds(&window) {
+                // WebView2 is a child HWND. Include the GTK client-side frame
+                // between the window widget and its native surface.
+                let (dx, dy) = window.surface_transform();
                 let _ = view.set_bounds(Rect {
-                    position: LogicalPosition::new(bounds.x() as f64, bounds.y() as f64).into(),
+                    position: LogicalPosition::new(f64::from(bounds.x()) + dx, f64::from(bounds.y()) + dy).into(),
                     size: LogicalSize::new(w as f64, h as f64).into(),
                 });
                 let _ = view.set_visible(true);

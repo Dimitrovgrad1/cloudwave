@@ -9,18 +9,86 @@ pub fn path(dir: &Path, url: &Url) -> PathBuf {
     dir.join("offline").join(key(url)).with_extension("mp3")
 }
 static WRITER: Mutex<()> = Mutex::new(());
+fn managed(file: &Path) -> Option<Song> {
+    let meta = file.with_extension("json");
+    let stem = file.file_stem()?.to_str()?;
+    if file.extension()? != "mp3"
+        || stem.len() != 64
+        || !fs::symlink_metadata(file).is_ok_and(|m| m.is_file())
+        || !fs::symlink_metadata(&meta).is_ok_and(|m| m.is_file() && m.len() <= 65536)
+    {
+        return None;
+    }
+    let (link, title, author, urn, _) =
+        serde_json::from_slice::<(String, String, String, Option<String>, String)>(
+            &fs::read(meta).ok()?,
+        )
+        .ok()?;
+    let url = public_link(&link)?;
+    (stem == key(&url)).then_some(Song {
+        url,
+        title,
+        author,
+        urn,
+        artwork: None,
+    })
+}
+fn inventory(dir: &Path) -> (Vec<Song>, u64) {
+    let mut songs = vec![];
+    let mut size = 0;
+    for file in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if let Some(song) = managed(&file.path())
+            && let Ok(meta) = file.metadata()
+        {
+            size += meta.len();
+            songs.push(song);
+        }
+    }
+    songs.sort_by_cached_key(|s| (s.author.to_lowercase(), s.title.to_lowercase()));
+    (songs, size)
+}
+pub fn usage(dir: PathBuf, status: &gtk::Label) {
+    let weak = status.downgrade();
+    glib::spawn_future_local(async move {
+        if let Ok((songs, size)) =
+            gio::spawn_blocking(move || inventory(&dir.join("offline"))).await
+            && let Some(status) = weak.upgrade()
+        {
+            status.set_label(&format!(
+                "В кэше · {} треков · {:.1} МБ",
+                songs.len(),
+                size as f64 / 1048576.
+            ));
+        }
+    });
+}
 fn trim(dir: &Path, limit: u64) {
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
     let mut items = vec![];
     let mut total = 0;
     for f in fs::read_dir(dir).into_iter().flatten().flatten() {
         let p = f.path();
         if p.extension().is_some_and(|x| x == "mp3")
+            && p.file_stem().is_some_and(|s| s.len() == 64)
             && let Ok(m) = f.metadata()
         {
             total += m.len();
             items.push((m.modified().ok(), p, m.len()))
         }
     }
+    if total <= limit {
+        return;
+    }
+    items.retain(|(_, p, n)| {
+        if managed(p).is_some() {
+            true
+        } else {
+            total -= n;
+            false
+        }
+    });
     items.sort();
     for (_, p, n) in items {
         if total <= limit {
@@ -40,8 +108,8 @@ fn cache(
     limit: u64,
 ) -> Option<()> {
     let to = path(dir, &s.url);
-    if to.is_file() {
-        return Some(());
+    if to.exists() {
+        return managed(&to).map(|_| ());
     }
     let (link, track) = {
         let mut lock = session.lock().ok()?;
@@ -211,26 +279,23 @@ impl App {
                         }
                     }
                     let n = songs.len();
-                    let mut count = 0;
                     let mut order = Vec::new();
                     for song in songs {
                         let url = song.url.clone();
                         if cache(&session, profile, &dir, song, limit).is_some() {
                             order.push(url);
-                            count += 1
                         }
                     }
+                    order.retain(|url| path(&dir, url).is_file());
+                    let count = order.len();
                     if let Some(link) = link.filter(|_| count > 0) {
-                        let entries = order
-                            .iter()
-                            .filter(|url| path(&dir, url).is_file())
-                            .map(Url::as_str)
-                            .collect::<Vec<_>>();
-                        count = entries.len();
-                        settings::save(
+                        let entries = order.iter().map(Url::as_str).collect::<Vec<_>>();
+                        if !settings::save(
                             playlist_index(&dir, &link),
                             &serde_json::to_vec(&entries).ok()?,
-                        );
+                        ) {
+                            return None;
+                        }
                     }
                     Some((count, n))
                 })
@@ -261,38 +326,34 @@ impl App {
             .child(&scroller(&body))
             .build();
         let dir = self.player.profile.borrow().clone();
-        let mut songs = vec![];
-        for f in fs::read_dir(dir.join("offline"))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            if !f.path().extension().is_some_and(|v| v == "json") {
-                continue;
-            }
-            if let Ok(b) = fs::read(f.path())
-                && let Ok((url, title, author, urn, _)) =
-                    serde_json::from_slice::<(String, String, String, Option<String>, String)>(&b)
-                && let Some(url) = public_link(&url)
-                && path(&dir, &url).is_file()
-            {
-                songs.push(Song {
-                    url,
-                    title,
-                    author,
-                    urn,
-                    artwork: None,
-                })
-            }
-        }
-        let v = Rc::new(songs);
-        if v.is_empty() {
-            body.append(&label("Кэш пуст", "subtitle"))
-        }
-        for (i, s) in v.iter().enumerate() {
-            body.append(&self.track_row(s.clone(), None, Some((v.clone(), i)), None, false))
-        }
+        let loading = label("Читаем кэш…", "subtitle");
+        body.append(&loading);
         win.present();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let folder = dir.join("offline");
+            let Ok((songs, size)) = gio::spawn_blocking(move || inventory(&folder)).await else {
+                loading.set_label("Не удалось прочитать кэш");
+                return;
+            };
+            let Some(app) = weak.upgrade() else { return };
+            if body.root().is_none() || dir != *app.player.profile.borrow() {
+                return;
+            }
+            if songs.is_empty() {
+                loading.set_label("Кэш пуст");
+                return;
+            }
+            loading.set_label(&format!(
+                "Офлайн · {} треков · {:.1} МБ",
+                songs.len(),
+                size as f64 / 1048576.
+            ));
+            let v = Rc::new(songs);
+            app.rows(&body, v.len(), 0, move |a, i| {
+                a.track_row(v[i].clone(), None, Some((v.clone(), i)), None, false)
+            });
+        });
     }
     pub fn folder(self: &Rc<Self>) {
         let Some(win) = self.window.upgrade() else {
@@ -472,10 +533,26 @@ fn trim_removes_only_managed_files() {
     for name in ["one.mp3", "one.json", "original.flac"] {
         fs::write(d.join(name), b"audio").unwrap()
     }
+    let url = public_link("https://soundcloud.com/user/valid").unwrap();
+    let owned = d.join(key(&url)).with_extension("mp3");
+    let other = d.join("a".repeat(64)).with_extension("mp3");
+    for file in [&owned, &other] {
+        fs::write(file, b"audio").unwrap();
+        fs::write(
+            file.with_extension("json"),
+            serde_json::json!([url.as_str(), "test", "artist", null, ""]).to_string(),
+        )
+        .unwrap();
+    }
+    let (tracks, size) = inventory(&d);
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(size, 5);
     trim(&d, 2);
+    assert!(!owned.exists() && !owned.with_extension("json").exists());
+    assert!(other.exists() && other.with_extension("json").exists());
     assert!(
-        !d.join("one.mp3").exists()
-            && !d.join("one.json").exists()
+        d.join("one.mp3").exists()
+            && d.join("one.json").exists()
             && d.join("original.flac").is_file()
     );
     fs::remove_dir_all(d).unwrap()

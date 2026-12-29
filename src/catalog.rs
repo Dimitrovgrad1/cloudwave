@@ -2,6 +2,51 @@ use super::*;
 use player::Queue;
 use soundcloud::{Comments, Playlist};
 
+// Keep the playing row even if it is a repeated track. Earlier duplicates
+// must not shift selection to a different recording.
+fn unique_queue(songs: &[Song], index: usize) -> Queue {
+    let mut ids = std::collections::HashSet::new();
+    let mut urls = std::collections::HashSet::new();
+    let mut next = Vec::new();
+    let mut selected = 0;
+    for (i, s) in songs.iter().enumerate() {
+        if i != index
+            && (s.url == songs[index].url
+                || s.urn.is_some() && s.urn == songs[index].urn
+                || urls.contains(&s.url)
+                || s.urn.as_ref().is_some_and(|id| ids.contains(id)))
+        {
+            continue;
+        }
+        if i == index {
+            selected = next.len();
+        }
+        urls.insert(s.url.clone());
+        if let Some(id) = &s.urn {
+            ids.insert(id.clone());
+        }
+        next.push(s.clone());
+    }
+    (Rc::new(next), selected)
+}
+#[test]
+fn duplicates_keep_current_track_and_order() {
+    let song = |n| Song {
+        url: Url::parse(&format!("https://soundcloud.com/test/t{n}")).unwrap(),
+        title: format!("song{n}"),
+        author: "test".into(),
+        artwork: None,
+        urn: Some(format!("soundcloud:tracks:{n}")),
+    };
+    let mut list = [1, 2, 2, 1, 3, 4, 1].map(song);
+    list[5].urn = list[4].urn.clone();
+    let (result, index) = unique_queue(&list, 3);
+    assert_eq!(index, 1);
+    assert_eq!(
+        result.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(),
+        ["song2", "song1", "song3"]
+    );
+}
 impl App {
     pub fn enqueue_song(self: &Rc<Self>, song: Song) {
         let old = self.player.queue();
@@ -56,9 +101,97 @@ impl App {
             &format!("Next Up  ·  {} из {}", index + 1, songs.len()),
             "heading",
         ));
+        let actions = row(6);
+        if !self.player.prefs.borrow().streamer
+            && let Some(reason) = self.mix_reason()
+        {
+            let source = label(&format!("Источник · {reason}"), "subtitle");
+            source.set_wrap(true);
+            source.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            view.append(&source);
+        }
+        let save = gtk::Button::with_label("Сохранить как плейлист");
+        save.set_tooltip_text(Some("Сохранить всю очередь в медиатеку на этом устройстве"));
+        let unique = gtk::Button::with_label("Убрать повторы");
+        unique.set_tooltip_text(Some(
+            "Оставить текущую запись и по одной копии остальных треков",
+        ));
+        actions.append(&save);
+        actions.append(&unique);
+        view.append(&actions);
+        save.connect_clicked(glib::clone!(
+            #[weak(rename_to=app)]
+            self,
+            move |_| {
+                let Some((q, _)) = app.player.queue() else {
+                    return;
+                };
+                let title = glib::DateTime::now_local()
+                    .and_then(|d| d.format("Очередь · %d.%m.%Y %H:%M"))
+                    .map_or("Очередь".to_owned(), |d| d.to_string());
+                app.local_playlist(title, &q);
+            }
+        ));
+        unique.connect_clicked(glib::clone!(
+            #[weak(rename_to=app)]
+            self,
+            move |b| {
+                let Some((q, i)) = app.player.queue() else {
+                    return;
+                };
+                let (next, j) = unique_queue(&q, i);
+                if q.len() == next.len() {
+                    b.set_label("Повторов нет");
+                    b.set_sensitive(false);
+                    return;
+                }
+                app.edit_queue(q, i, next, j);
+            }
+        ));
         self.rows(view, songs.len(), index, move |app, i| {
             app.queue_row(songs.clone(), i)
         })
+    }
+    pub fn edit_queue(
+        self: &Rc<Self>,
+        old: Rc<Vec<Song>>,
+        index: usize,
+        next: Rc<Vec<Song>>,
+        selected: usize,
+    ) {
+        self.store.inherit(&old, &next);
+        self.player.replace_queue((next.clone(), selected));
+        self.update_up();
+        self.refresh_queue_view();
+        let Some(view) = self
+            .details
+            .last_child()
+            .filter(|w| w.has_css_class("queue-view"))
+            .and_downcast::<gtk::Box>()
+        else {
+            return;
+        };
+        let undo =
+            gtk::Button::with_label(&format!("Удалено · {}   Отменить", old.len() - next.len()));
+        view.prepend(&undo);
+        undo.connect_clicked(glib::clone!(
+            #[weak(rename_to=app)]
+            self,
+            move |button| {
+                if !app
+                    .player
+                    .queue()
+                    .is_some_and(|(q, i)| Rc::ptr_eq(&q, &next) && i == selected)
+                {
+                    button.set_label("Очередь уже изменилась");
+                    button.set_sensitive(false);
+                    return;
+                }
+                app.player.replace_queue((old.clone(), index));
+                app.update_up();
+                app.refresh_queue_view();
+            }
+        ));
     }
     pub fn scroll_top(&self) {
         if let Some(s) = self

@@ -176,8 +176,19 @@ impl Login {
             if !peer.ip().is_loopback() {
                 continue;
             }
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+            // Winsock can inherit the listener's nonblocking mode. Only accept()
+            // should poll: a partial browser request must wait for its headers.
+            if stream.set_nonblocking(false).is_err()
+                || stream
+                    .set_read_timeout(Some(Duration::from_millis(350)))
+                    .is_err()
+                || stream
+                    .set_write_timeout(Some(Duration::from_secs(1)))
+                    .is_err()
+            {
+                authlog::failure("Callback", "Не удалось настроить локальное подключение");
+                continue;
+            }
             let mut data = [0u8; 16384];
             let mut len = 0;
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -279,11 +290,14 @@ mod tests {
             socket
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
+            // A browser may deliver the request line and headers separately.
             write!(
                 socket,
-                "GET /callback?code=example&state={state} HTTP/1.1\r\nHost: 127.0.0.1:43821\r\n\r\n"
+                "GET /callback?code=example&state={state} HTTP/1.1\r\n"
             )
             .unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            socket.write_all(b"Host: 127.0.0.1:43821\r\n\r\n").unwrap();
             let mut response = String::new();
             socket.read_to_string(&mut response).unwrap();
             assert!(response.starts_with(&format!("HTTP/1.1 {status}")));

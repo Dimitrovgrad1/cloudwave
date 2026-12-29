@@ -931,6 +931,7 @@ fn build_window(application: &gtk::Application, connect: bool) -> Rc<App> {
         #[strong]
         app,
         move |_| {
+            app.player.save_queue();
             app.player.stop();
         }
     ));
@@ -944,7 +945,8 @@ fn build_window(application: &gtk::Application, connect: bool) -> Rc<App> {
         app.player.on_queue.replace(Some(Box::new(move || {
             if let Some(app) = weak.upgrade() {
                 app.mix_step();
-                app.update_up()
+                app.update_up();
+                app.refresh_queue_view()
             }
         })));
         let generation = Cell::new(0);
@@ -1058,6 +1060,7 @@ impl App {
                 }
                 _ => app.set_api_ready(false),
             }
+            app.player.restore_queue();
             app.render_bookmarks();
             home::populate(&app);
         });
@@ -1577,6 +1580,10 @@ mod tests {
                 assert_eq!(std::iter::successors(audio.first_child(), |w| w.next_sibling()).filter(|w| w.is_visible()).count(), 3);
                 pause().await;
                 save_preview(&settings,"CW_RESULTS");
+                search.grab_focus();
+                search.emit_activate();
+                assert!(gtk::prelude::GtkWindowExt::focus(&settings)
+                    .is_some_and(|widget| widget.is_ancestor(&audio)));
                 search.set_text("");
                 nav.set_selected(2);
                 assert_eq!(nav.model().unwrap().n_items(),9);
@@ -1606,6 +1613,102 @@ mod tests {
             glib::timeout_future(std::time::Duration::from_millis(100)).await;
         }
         panic!("Не началось воспроизведение: {}", player.status.text());
+    }
+
+    #[test]
+    #[ignore = "GTK, temporary profile only"]
+    fn queue_and_wrapped_window() {
+        gtk::disable_setlocale();
+        gtk::test_synced(|| {
+            let application = gtk::Application::builder()
+                .application_id(APP_ID)
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            application.register(gio::Cancellable::NONE).unwrap();
+            let app = build_window(&application, false);
+            let win = app.window.upgrade().unwrap();
+            let dir = std::env::temp_dir().join(glib::uuid_string_random().as_str());
+            std::fs::create_dir_all(&dir).unwrap();
+            app.player.profile.replace(dir.clone());
+            let mut rows = String::new();
+            let t = glib::DateTime::now_local().unwrap().to_unix() as u64;
+            for i in 0..1800u64 {
+                let j = i as usize % 3;
+                let entry = serde_json::json!({
+                    "at": t - (i%24)*3600 - (i%5)*86400,
+                    "seconds": ((i%24)*13/24)+1,
+                    "title": (["Туман", "Огни", "Берег"][j]),
+                    "artist": (["Север", "Небо", "Заря"][j]),
+                    "genre": (["House", "Ambient", "Pop"][j])
+                });
+                rows.push_str(&format!("{entry}\n"));
+            }
+            std::fs::write(dir.join("listens.jsonl"), rows).unwrap();
+            let songs = Rc::new(
+                [1, 2, 1, 3]
+                    .map(|i| Song {
+                        url: Url::parse(&format!("https://soundcloud.com/test/t{i}")).unwrap(),
+                        title: format!("Трек {i}"),
+                        author: "Тест".into(),
+                        artwork: None,
+                        urn: None,
+                    })
+                    .to_vec(),
+            );
+            app.player.replace_queue((songs.clone(), 2));
+            app.player.list.emit_clicked();
+            let view = app.details.last_child().unwrap();
+            let unique = view
+                .first_child()
+                .unwrap()
+                .next_sibling()
+                .unwrap()
+                .last_child()
+                .unwrap()
+                .downcast::<gtk::Button>()
+                .unwrap();
+            unique.emit_clicked();
+            assert_eq!(app.player.queue().unwrap().1, 1);
+            let undo = view
+                .first_child()
+                .unwrap()
+                .downcast::<gtk::Button>()
+                .unwrap();
+            undo.emit_clicked();
+            assert_eq!(app.player.queue().unwrap().1, 2);
+            assert!(Rc::ptr_eq(&app.player.queue().unwrap().0, &songs));
+            stats::show(&app);
+            glib::MainContext::default().block_on(async {
+                glib::timeout_future(std::time::Duration::from_millis(650)).await;
+                let wrapped = gtk::Window::list_toplevels()
+                    .into_iter()
+                    .filter_map(|w| w.downcast::<gtk::Window>().ok())
+                    .find(|w| w.title().as_deref() == Some("Мой Wrapped"))
+                    .unwrap();
+                assert!(wrapped.is_visible());
+                let page = wrapped
+                    .child()
+                    .unwrap()
+                    .first_child()
+                    .unwrap()
+                    .first_child()
+                    .unwrap();
+                let period = page
+                    .first_child()
+                    .unwrap()
+                    .downcast::<gtk::DropDown>()
+                    .unwrap();
+                period.set_selected(2);
+                glib::timeout_future(std::time::Duration::from_millis(200)).await;
+                assert!(page.last_child().unwrap().is_sensitive());
+                save_preview(&wrapped, "CW_WRAPPED_SCREEN");
+                app.player.prefs.borrow_mut().streamer = true;
+                glib::timeout_future(std::time::Duration::from_millis(350)).await;
+                assert!(!wrapped.is_visible());
+            });
+            win.destroy();
+            std::fs::remove_dir_all(dir).unwrap();
+        });
     }
 
     fn save_preview(window: &impl IsA<gtk::Window>, variable: &str) {

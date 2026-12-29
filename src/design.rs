@@ -92,11 +92,7 @@ pub fn apply(w: &impl IsA<gtk::Widget>, name: &str) {
     // All layout observers must see the final palette in a single notification.
     // In particular, switching between both SoundCloud styles keeps the EQ in place.
     let _changes = w.freeze_notify();
-    let name = if name == "light" || STYLES.iter().any(|(s, ..)| *s == name) {
-        name
-    } else {
-        "modern"
-    };
+    let name = if valid(name) { name } else { "modern" };
     for (class, ..) in STYLES {
         w.remove_css_class(class)
     }
@@ -117,8 +113,16 @@ pub fn apply(w: &impl IsA<gtk::Widget>, name: &str) {
     }
     w.queue_draw();
 }
-pub fn inherit(w: &gtk::ApplicationWindow, dialog: &gtk::Window) {
-    let name = STYLES
+pub fn title(name: &str) -> &str {
+    STYLES.iter()
+        .find(|style| style.0 == name)
+        .map_or("Светлая", |style| style.1)
+}
+pub fn valid(name: &str) -> bool {
+    name == "light" || STYLES.iter().any(|(s, ..)| *s == name)
+}
+pub fn current(w: &gtk::ApplicationWindow) -> &'static str {
+    STYLES
         .iter()
         .find(|(class, ..)| w.has_css_class(class))
         .map(|s| s.0)
@@ -126,8 +130,10 @@ pub fn inherit(w: &gtk::ApplicationWindow, dialog: &gtk::Window) {
             "light"
         } else {
             "modern"
-        });
-    apply(dialog, name);
+        })
+}
+pub fn inherit(w: &gtk::ApplicationWindow, dialog: &gtk::Window) {
+    apply(dialog, current(w));
 }
 pub fn init(w: &gtk::ApplicationWindow, b: &gtk::Button, connect: bool) {
     let read = |k: &str| {

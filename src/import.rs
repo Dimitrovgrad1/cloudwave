@@ -56,6 +56,8 @@ struct Entry {
     #[serde(default)]
     missed: bool,
     #[serde(default)]
+    review: bool,
+    #[serde(default)]
     manual: bool,
     link: Option<String>,
     #[serde(default)]
@@ -71,6 +73,7 @@ struct List {
     items: Vec<Entry>,
 }
 struct Editor {
+    filter: Cell<u32>,
     path: PathBuf,
     data: Rc<RefCell<List>>,
     body: glib::WeakRef<gtk::Box>,
@@ -86,6 +89,7 @@ impl Entry {
             genre: None,
             urn: None,
             missed: false,
+            review: false,
             manual: false,
             link: None,
             artist: String::new(),
@@ -132,6 +136,7 @@ impl Entry {
     fn choose(&mut self, s: &Song) {
         self.urn = s.urn.clone();
         self.missed = false;
+        self.review = false;
         self.link = Some(s.url.to_string());
         self.title = s.title.clone();
         self.artist = s.author.clone();
@@ -736,15 +741,34 @@ impl App {
         self.transfer_buttons(&header, &data, &status, &run);
         self.details.append(&header);
         self.details.append(&progress);
-        self.details.append(&status);
+        let filter = gtk::DropDown::from_strings(&[
+            "Все записи", "Подобрано", "Проверить версию", "Не найдено", "Ждут поиска"
+        ]);
+        filter.set_tooltip_text(Some("Фильтр по результатам подбора"));
+        let summary = row(10);
+        status.set_hexpand(true);
+        summary.append(&status);
+        summary.append(&filter);
+        self.details.append(&summary);
         self.details.append(&body);
         let editor = Rc::new(Editor {
+            filter: Cell::new(0),
             path: path.clone(),
             data: data.clone(),
             body: body.downgrade(),
             run: run.downgrade(),
             status: status.downgrade(),
         });
+        filter.connect_selected_notify(glib::clone!(
+            #[weak(rename_to=app)]
+            self,
+            #[strong]
+            editor,
+            move |filter| {
+                editor.filter.set(filter.selected());
+                app.list_rows(&editor, 0);
+            }
+        ));
         self.list_rows(&editor, 0);
         let running = Rc::new(Cell::new(false));
         let current = Rc::new(RefCell::new(None::<tokio::task::AbortHandle>));
@@ -784,6 +808,8 @@ impl App {
                 progress.set_visible(true);
                 btn.set_label("Остановить");
                 body.set_sensitive(false);
+                filter.set_sensitive(false);
+                let filter = filter.clone();
                 let editor = editor.clone();
                 let btn = btn.clone();
                 let running = running.clone();
@@ -823,9 +849,16 @@ impl App {
                         if body.root().is_none() || path.parent() != Some(&app.list_dir()) {
                             break;
                         }
+                        use vk_import::matching::Selection;
                         match result {
-                            Ok(Ok(Some(track))) => data.borrow_mut().items[i].matched(track),
-                            Ok(Ok(None)) => data.borrow_mut().items[i].missed = true,
+                            Ok(Ok(Selection::Matched(track))) => {
+                                data.borrow_mut().items[i].matched(track)
+                            }
+                            Ok(Ok(selection)) => {
+                                let mut list = data.borrow_mut();
+                                list.items[i].missed = true;
+                                list.items[i].review = matches!(selection, Selection::Review);
+                            }
                             Ok(Err(e)) => {
                                 problem = Some(e);
                                 break;
@@ -846,6 +879,7 @@ impl App {
                     progress.set_visible(false);
                     btn.set_sensitive(true);
                     body.set_sensitive(true);
+                    filter.set_sensitive(true);
                     btn.set_label("Найти в SoundCloud");
                     if path.parent() == Some(&app.list_dir()) {
                         if let Err(e) = save(&path, &data.borrow()) {
@@ -883,8 +917,11 @@ impl App {
             })
             .collect();
         let songs = Rc::new(songs);
+        let review = list.items.iter().filter(|e| e.review).count();
+        let missing = list.items.iter().filter(|e| e.missed && !e.review).count();
+        status.set_wrap(true);
         status.set_label(&format!(
-            "Доступно · {} из {}",
+            "Доступно · {} из {}    Проверить · {review}    Не найдено · {missing}",
             songs.len(),
             list.items.len()
         ));
@@ -902,10 +939,20 @@ impl App {
         } else {
             "Найти в SoundCloud"
         });
-        let count = list.items.len();
+        let visible: Vec<_> = list.items.iter().enumerate().filter_map(|(i, e)| {
+            let category = if e.review { 2 } else if e.missed { 3 }
+                else if e.needs_match() { 4 } else { 1 };
+            (editor.filter.get() == 0 || editor.filter.get() == category).then_some(i)
+        }).collect();
         drop(list);
+        if visible.is_empty() {
+            body.append(&label("Нет записей с этим статусом", "subtitle"));
+            return;
+        }
+        let page_focus = visible.partition_point(|&i| i < focus).min(visible.len()-1);
         let editor = editor.clone();
-        self.rows(&body, count, focus, move |app, i| {
+        self.rows(&body, visible.len(), page_focus, move |app, position| {
+            let i = visible[position];
             let q = editor.data.borrow().items[i].query.clone();
             let line = if let Some(index) = positions[i] {
                 app.track_row(
@@ -924,7 +971,13 @@ impl App {
                 line
             };
             let entry = &editor.data.borrow().items[i];
-            if entry.missed {
+            if entry.review {
+                let reason = label("Проверить версию", "subtitle");
+                reason.set_tooltip_text(Some(
+                    "Несколько близких совпадений или другая версия. Выбери запись вручную.",
+                ));
+                line.append(&reason);
+            } else if entry.missed {
                 line.append(&label("Не найдено", "subtitle"));
             }
             if let Some(genre) = &entry.genre {
@@ -1039,7 +1092,10 @@ impl App {
             apply,
             move |_| apply(None)
         ));
+        let preview = Rc::new(player::Preview::default());
         let render = Rc::new(glib::clone!(
+            #[weak]
+            status,
             #[weak(rename_to=app)]
             self,
             move |target: &gtk::Box, songs: Vec<Song>| {
@@ -1052,6 +1108,7 @@ impl App {
                     info.append(&single_line(&song.title, "track-title"));
                     info.append(&single_line(&song.author, "subtitle"));
                     line.append(&info);
+                    line.append(&preview.button(&app.player, song.clone(), &status));
                     let select = gtk::Button::with_label("Выбрать");
                     select.connect_clicked(glib::clone!(
                         #[strong]
@@ -1170,7 +1227,7 @@ mod tests {
     fn metadata_never_replaces_local_source() {
         let mut e = Entry::new("One");
         e.missed = true;
-        e.link = Some("file:///tmp/fixture.wav".into());
+        e.link = Some("file:///C:/tmp/fixture.wav".into());
         let track=serde_json::from_value(serde_json::json!({
             "title":"One", "duration":120000, "genre":"Rock", "permalink_url":"https://soundcloud.com/artist/one",
             "artwork_url":"https://i1.sndcdn.com/artworks-123-large.jpg?signature=test",
@@ -1236,8 +1293,8 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].query, "A, B Name, part \"2\"");
         assert!(parse("https://vk.com/music/playlist/1").is_empty());
-        assert!(local_file("file:///tmp/demo.wav").is_some());
-        assert!(local_file("file:///tmp/no.txt").is_none());
+        assert!(local_file("file:///C:/tmp/demo.wav").is_some());
+        assert!(local_file("file:///C:/tmp/no.txt").is_none());
     }
     #[test]
     fn duration_and_manual_selection_survive_reload() {
@@ -1245,7 +1302,7 @@ mod tests {
             parse("Artist Name(s),Track Name,Duration (ms)\nExample,Song,143000").remove(0);
         assert_eq!(entry.seconds, Some(143));
         assert_eq!(seconds("PT2M23S"), Some(143));
-        entry.link = Some("file:///tmp/fixture.wav".into());
+        entry.link = Some("file:///C:/tmp/fixture.wav".into());
         entry.manual = true;
         let restored: Entry = serde_json::from_slice(&serde_json::to_vec(&entry).unwrap()).unwrap();
         assert!(!restored.needs_match());
@@ -1286,7 +1343,7 @@ mod tests {
             app.guest.set(true);
             let dir = app.list_dir();
             let mut song = Entry::new("North — Air");
-            song.link = Some("file:///tmp/fixture.wav".into());
+            song.link = Some("file:///C:/tmp/fixture.wav".into());
             save(
                 &dir.join("files.json"),
                 &List {
@@ -1321,6 +1378,11 @@ mod tests {
                     .unwrap()
                     .emit_clicked();
                 wait().await;
+                let preview = button(dialog().upcast_ref(), "media-playback-start-symbolic").unwrap();
+                let generation = app.player.generation_id();
+                preview.emit_clicked();
+                preview.emit_clicked();
+                assert_eq!(app.player.generation_id(), generation);
                 button(dialog().upcast_ref(), "Выбрать")
                     .unwrap()
                     .emit_clicked();

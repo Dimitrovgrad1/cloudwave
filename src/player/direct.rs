@@ -542,8 +542,10 @@ mod tests {
         let mut list = parse(&base(), PACKED).unwrap().unwrap();
         list.fixture = Some(vec![b"abc".to_vec(), b"defg".to_vec()]);
         let source = Source::register(list).unwrap();
-        assert!(!source.path().contains("abc"));
         let key = source.key.clone().unwrap();
+        // An opaque UUID may itself contain the hex sequence "abc".
+        assert!(gtk::glib::uuid_string_is_valid(&key));
+        assert_eq!(source.path(), format!("cwseg://{key}"));
         let uri = std::ffi::CString::new(format!("cwseg://{key}")).unwrap();
         unsafe {
             let mut out = std::mem::MaybeUninit::uninit();

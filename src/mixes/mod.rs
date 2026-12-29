@@ -130,12 +130,12 @@ pub struct Mix {
     seeds: Vec<Url>,
     lead: Option<Url>,
     sources: Vec<Track>,
-    known: HashSet<Url>,
+    known: Arc<HashSet<Url>>,
     day: usize,
 }
 
 fn combine(lists: Vec<Vec<Track>>, exclude: &HashSet<Url>, day: usize) -> Vec<Track> {
-    let mut seen = exclude.clone();
+    let mut seen = HashSet::new();
     let mut result = vec![];
     let mut lists: Vec<_> = lists
         .into_iter()
@@ -150,7 +150,7 @@ fn combine(lists: Vec<Vec<Track>>, exclude: &HashSet<Url>, day: usize) -> Vec<Tr
     loop {
         let previous = result.len();
         for list in &mut lists {
-            if let Some(track) = list.find(|t| t.song().is_some_and(|s| seen.insert(s.url))) {
+            if let Some(track) = list.find(|t| t.song().is_some_and(|s| !exclude.contains(&s.url) && seen.insert(s.url))) {
                 result.push(track);
                 if result.len() == 250 {
                     return result;
@@ -172,8 +172,25 @@ impl Mix {
             lead: None,
             sources: vec![],
             seeds: vec![],
-            known: HashSet::new(),
+            known: Default::default(),
             day: 0,
+        }
+    }
+    pub fn diversify_covers(mixes: &mut [Mix], similar: &[Mix], store: &Store) {
+        let mut seen: HashSet<_> = similar.iter().filter_map(|m| m.artwork(store)).collect();
+        for m in mixes {
+            if let Some(current) = m.artwork(store)
+                && !seen.insert(current)
+                && matches!(m.kind, Kind::Genre(_))
+                && let Some(art) = m
+                    .sources
+                    .iter()
+                    .filter_map(Track::artwork)
+                    .find(|url| seen.insert(url.clone()))
+            {
+                // Existing saved pools always retain their own pinned cover.
+                m.lead = Some(art);
+            }
         }
     }
     pub fn for_profile(&self) -> bool {
@@ -242,8 +259,8 @@ impl Mix {
         }
         let exclude = match self.kind {
             Kind::Discover | Kind::Similar(_) => self.known.clone(),
-            Kind::Station => self.seeds.iter().cloned().collect(),
-            _ => HashSet::new(),
+            Kind::Station => Arc::new(self.seeds.iter().cloned().collect()),
+            _ => Arc::default(),
         };
         let tracks = combine(lists, &exclude, self.day);
         if tracks.is_empty() {
@@ -256,7 +273,9 @@ impl Mix {
 }
 
 pub fn build(bookmarks: &[String], history: &History, day: usize) -> Vec<Mix> {
-    let saved: Vec<_> = bookmarks.iter().filter_map(|s| public_link(s)).collect();
+    let mut distinct = HashSet::new();
+    let saved: Vec<_> = bookmarks.iter().filter_map(|s| public_link(s))
+        .filter(|url| distinct.insert(url.clone())).collect();
     let recent: Vec<_> = history
         .entries
         .iter()
@@ -264,13 +283,16 @@ pub fn build(bookmarks: &[String], history: &History, day: usize) -> Vec<Mix> {
         .collect();
     let mut favorites = history.entries.clone();
     favorites.sort_by_key(|e| std::cmp::Reverse(e.plays));
-    let known: HashSet<_> = saved.iter().chain(&recent).cloned().collect();
+    let mut known = distinct;
+    known.extend(recent.iter().cloned());
     if known.is_empty() {
         return vec![];
     }
-    let mut ranked = vec![];
+    let known = Arc::new(known);
+    let mut ranked = Vec::with_capacity(known.len());
+    let mut added = HashSet::with_capacity(known.len());
     let mut push = |url: Url| {
-        if !ranked.contains(&url) {
+        if added.insert(url.clone()) {
             ranked.push(url)
         }
     };
@@ -288,7 +310,7 @@ pub fn build(bookmarks: &[String], history: &History, day: usize) -> Vec<Mix> {
     for u in saved.iter().chain(&recent) {
         push(u.clone());
     }
-    let mut seeds = ranked.clone();
+    let mut seeds = ranked;
     if seeds.len() > 2 {
         let n = seeds.len() - 1;
         seeds[1..].rotate_left(day % n);
@@ -377,6 +399,12 @@ pub fn build(bookmarks: &[String], history: &History, day: usize) -> Vec<Mix> {
 // Use the same library snapshot for the genre, artwork and station requests.
 fn personalize(mixes: &mut [Mix], tracks: &[Track], history: &History) {
     let genres = pool::genre_groups(tracks);
+    let mut by_url = std::collections::HashMap::new();
+    for track in tracks {
+        if let Some(url) = public_link(&track.permalink_url) {
+            by_url.entry(url).or_insert(track);
+        }
+    }
     let mut used = HashSet::new();
     for m in mixes {
         if let Kind::Genre(i) = m.kind
@@ -398,16 +426,9 @@ fn personalize(mixes: &mut [Mix], tracks: &[Track], history: &History) {
                 .collect();
             m.subtitle = genre.clone();
         }
-        m.sources = tracks
-            .iter()
-            .filter(|t| public_link(&t.permalink_url).is_some_and(|u| m.seeds.contains(&u)))
-            .cloned()
-            .collect();
+        m.sources = m.seeds.iter().filter_map(|u| by_url.get(u).copied().cloned()).collect();
         let artwork = |url: &Url| {
-            m.sources
-                .iter()
-                .find(|t| public_link(&t.permalink_url).as_ref() == Some(url))
-                .and_then(Track::artwork)
+            by_url.get(url).and_then(|t| t.artwork())
                 .or_else(|| {
                     history
                         .entries
@@ -429,16 +450,14 @@ fn personalize(mixes: &mut [Mix], tracks: &[Track], history: &History) {
 
 fn local_mixes(songs: &[Song], history: &History, day: usize) -> Vec<Mix> {
     use std::hash::{Hash, Hasher};
+    let plays: std::collections::HashMap<_, _> = history.entries.iter()
+        .map(|e| (e.url.as_str(), e.plays)).collect();
     let mut ranked: Vec<_> = songs
         .iter()
         .map(|song| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (day, &song.url).hash(&mut h);
-            let count = history
-                .entries
-                .iter()
-                .find(|e| e.url == song.url.as_str())
-                .map_or(0, |e| e.plays);
+            let count = plays.get(song.url.as_str()).copied().unwrap_or(0);
             (song, h.finish(), count)
         })
         .collect();
@@ -450,7 +469,7 @@ fn local_mixes(songs: &[Song], history: &History, day: usize) -> Vec<Mix> {
                 subtitle: subtitle.into(),
                 kind: Kind::Local(items),
                 day,
-                known: HashSet::new(),
+                known: Default::default(),
                 lead: None,
                 sources: vec![],
                 seeds: vec![],
@@ -630,6 +649,21 @@ mod tests {
         serde_json::from_value(serde_json::json!({"title":id.to_string(),"permalink_url":format!("https://soundcloud.com/test/{id}")})).unwrap()
     }
     #[test]
+    fn large_library_shares_snapshot_and_keeps_distinct_seeds() {
+        let tracks: Vec<_> = (0..500).map(track).collect();
+        let links: Vec<_> = tracks.iter().chain(&tracks).map(|t| t.permalink_url.clone()).collect();
+        let history = History::default();
+        let mut mixes = build(&links, &history, 42);
+        personalize(&mut mixes, &tracks, &history);
+        assert_eq!(mixes[0].known.len(), 500);
+        for m in &mixes {
+            assert!(Arc::ptr_eq(&m.known, &mixes[0].known));
+            assert_eq!(m.seeds.len(), m.sources.len());
+            assert_eq!(m.seeds.iter().collect::<HashSet<_>>().len(), m.seeds.len());
+        }
+    }
+
+    #[test]
     fn interleaves_stations_without_repeats_blocked_or_known_tracks() {
         let mut blocked = track(5);
         blocked.access = Some("blocked".into());
@@ -651,7 +685,7 @@ mod tests {
         let local: Vec<_> = (0..60)
             .map(|i| {
                 let mut s = track(i).song().unwrap();
-                s.url = Url::parse(&format!("file:///tmp/{i}.wav")).unwrap();
+                s.url = Url::parse(&format!("file:///C:/tmp/{i}.wav")).unwrap();
                 s
             })
             .collect();
@@ -693,6 +727,7 @@ mod tests {
         let mixes = build(&saved, &h, 0);
         assert_eq!(mixes[0].seeds[0], track(2).song().unwrap().url);
         assert_eq!(mixes[1].known.len(), 3);
+        assert!(mixes.iter().all(|mix| Arc::ptr_eq(&mixes[0].known, &mix.known)));
         assert_eq!(mixes[2].seeds.len(), 2);
         std::fs::remove_file(path).unwrap();
     }

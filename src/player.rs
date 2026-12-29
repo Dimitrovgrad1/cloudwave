@@ -1,3 +1,6 @@
+mod preview;
+pub(crate) use preview::Preview;
+mod checkpoint;
 mod direct;
 #[cfg(target_os = "linux")]
 #[path = "mpris.rs"]
@@ -272,7 +275,9 @@ impl Player {
             tint,
         });
         if let Some(m) = player.audio() {
-            crate::effects::apply(&m, &player.prefs.borrow(), false)
+            if let Err(error) = crate::effects::apply(&m, &player.prefs.borrow(), false) {
+                player.status.set_label(error);
+            }
         }
         let equalizer = crate::effects::equalizer(&player);
         player.bar.append(&equalizer);
@@ -561,6 +566,16 @@ impl Player {
         button.set_tooltip_text(Some(&format!("{action} «{}»", row.title)));
     }
 
+    pub fn playback_pending(&self) -> bool {
+        self.is_playing() || (!self.toggle.is_sensitive() && self.requested.borrow().is_some())
+    }
+    pub fn reset_profile(&self) {
+        self.save_queue();
+        self.stop();
+        self.repeat.set_active(false);
+        self.shuffle.set_active(false);
+        self.update_controls();
+    }
     pub fn is_playing(&self) -> bool {
         self.loaded.get() && self.playing.get()
     }
@@ -591,7 +606,15 @@ impl Player {
         if !self.loaded.get() {
             let current = self.current.borrow().clone();
             if let Some(song) = current {
+                let restored = self
+                    .requested
+                    .borrow()
+                    .is_none()
+                    .then(|| self.start_at.get());
                 self.play(song);
+                if let Some(pos) = restored {
+                    self.start_at.set(pos);
+                }
             }
         } else if let Some(engine) = self.audio() {
             let paused = engine
@@ -1033,7 +1056,10 @@ impl Player {
         };
         self.appended.take();
         let m = w.mpv;
-        crate::effects::apply(&m, &self.prefs.borrow(), self.visual.get());
+        if let Err(error) = crate::effects::apply(&m, &self.prefs.borrow(), self.visual.get()) {
+            self.status.set_label(error);
+            return false;
+        }
         let _ = m.set_property("volume", if fade > 0. { 0. } else { self.volume.value() });
         if m.set_property("pause", false).is_err() {
             return false;
@@ -1182,6 +1208,19 @@ fn stage3_queue() {
                 .collect::<Vec<_>>(),
         );
         glib::MainContext::default().block_on(async {
+            let preview = Rc::new(Preview::default());
+            let status = gtk::Label::new(None);
+            let sample = preview.button(&p, v[2].clone(), &status);
+            let generation = p.generation_id();
+            sample.emit_clicked();
+            for _ in 0..50 {
+                glib::timeout_future(Duration::from_millis(40)).await;
+                if status.text().starts_with("Предпрослушивание") { break; }
+            }
+            assert!(status.text().starts_with("Предпрослушивание"), "{}", status.text());
+            sample.emit_clicked();
+            assert!(p.queue().is_none());
+            assert_eq!(p.generation_id(), generation);
             p.visual.set(true);
             p.configure(|s| {
                 s.fade = 1;

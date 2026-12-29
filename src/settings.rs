@@ -65,13 +65,34 @@ impl Default for Settings {
         }
     }
 }
+#[cfg(test)]
+fn test_config() -> PathBuf {
+    struct Config(PathBuf);
+    impl Drop for Config {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    thread_local! {
+        static CONFIG: Config = Config(std::env::temp_dir().join(glib::uuid_string_random().as_str()));
+    }
+    CONFIG.with(|config| config.0.clone())
+}
 pub fn dir() -> PathBuf {
+    #[cfg(test)]
+    return test_config();
+    #[cfg(not(test))]
     glib::user_config_dir().join("cloudwave")
 }
 pub fn save(path: PathBuf, data: &[u8]) -> bool {
-    if cfg!(test) {
+    // Other modules can pass paths outside the test profile (e.g. OBS).
+    #[cfg(test)]
+    if !path.starts_with(dir()) {
         return true;
     }
+    write_private(path, data)
+}
+pub(crate) fn write_private(path: PathBuf, data: &[u8]) -> bool {
     fs::create_dir_all(path.parent().unwrap()).is_ok()
         && gio::File::for_path(path)
             .replace_contents(
@@ -85,9 +106,6 @@ pub fn save(path: PathBuf, data: &[u8]) -> bool {
 }
 impl Settings {
     pub fn read() -> Self {
-        if cfg!(test) {
-            return Self::default();
-        }
         if let Some(s) = fs::read(dir().join("settings.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
@@ -125,23 +143,283 @@ impl Settings {
         (self.speed * self.effect_rate()).clamp(0.5, 2.)
     }
 }
+#[derive(Serialize, Deserialize)]
+struct Backup {
+    version: u8,
+    settings: Settings,
+    theme: String,
+    wave: String,
+    zoom: i32,
+    discord_id: String,
+}
+impl Backup {
+    fn capture(app: &App) -> Option<Self> {
+        let w = app.window.upgrade()?;
+        Some(Self {
+            version: 1,
+            settings: app.player.prefs.borrow().clone(),
+            theme: design::current(&w).into(),
+            wave: ["playable", "bouncy"]
+                .into_iter()
+                .find(|c| w.has_css_class(c))
+                .unwrap_or("classic-wave")
+                .into(),
+            zoom: app.layout.percent(),
+            discord_id: app.player.discord.app_id(),
+        })
+    }
+    fn decode(b: &[u8]) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_slice(b).ok()?;
+        value.get("settings")?.get("eq")?;
+        let v: Self = serde_json::from_value(value).ok()?;
+        (v.version == 1
+            && design::valid(&v.theme)
+            && matches!(v.wave.as_str(), "classic-wave" | "playable" | "bouncy")
+            && (80..=120).contains(&v.zoom)
+            && discord::valid(&v.discord_id))
+        .then_some(v)
+    }
+    fn load(path: &std::path::Path, current: &Self) -> Option<Self> {
+        use std::io::Read;
+        const MAX: u64 = 256 * 1024;
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .ok()?
+            .take(MAX + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > MAX {
+            return None;
+        }
+        if let Some(copy) = Self::decode(&bytes) {
+            return Some(copy);
+        }
+        // Unversioned backups only contained Settings.
+        let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        if value.get("version").is_some() || value.get("eq").is_none() {
+            return None;
+        }
+        Some(Self {
+            settings: serde_json::from_value(value).ok()?,
+            theme: current.theme.clone(),
+            wave: current.wave.clone(),
+            zoom: current.zoom,
+            discord_id: current.discord_id.clone(),
+            version: 1,
+        })
+    }
+    fn store(&self, path: PathBuf) -> bool {
+        serde_json::to_vec_pretty(self).is_ok_and(|bytes| save(path, &bytes))
+    }
+    fn summary(&self) -> String {
+        let state = |on| if on { "вкл." } else { "выкл." };
+        let s = &self.settings;
+        format!(
+            "Оформление — {}, масштаб {}%. Волна — {}.\nИзменятся звук, горячие клавиши и обновления. Лимит кэша составит {} ГБ. При уменьшении лимита старые загрузки могут удалиться.\nАвтозапуск — {}, Discord — {}, Last.fm — {}, OBS — {}, режим стримера — {}.\n\nТекущие параметры можно вернуть в разделе «Копии и журнал». Вход и медиатека сохранятся.",
+            design::title(&self.theme),
+            self.zoom,
+            match self.wave.as_str() {
+                "playable" => "Playable",
+                "bouncy" => "Bouncy",
+                _ => "Classic",
+            },
+            s.cache.clamp(1, 100),
+            state(s.startup),
+            state(s.discord),
+            state(s.lastfm),
+            state(s.obs),
+            state(s.streamer)
+        )
+    }
+    fn restore(self, app: &App) -> bool {
+        let Some(w) = app.window.upgrade() else {
+            return false;
+        };
+        if !save(dir().join("theme"), self.theme.as_bytes())
+            || !save(dir().join("wave"), self.wave.as_bytes())
+            || !app.player.discord.restore(self.discord_id)
+            || !app.layout.set(self.zoom)
+            || !app.player.configure_checked(|s| *s = self.settings.clean())
+        {
+            return false;
+        }
+        design::apply(&w, &self.theme);
+        for c in ["playable", "bouncy", "classic-wave"] {
+            w.remove_css_class(c)
+        }
+        w.add_css_class(&self.wave);
+        true
+    }
+}
+fn backup_actions(page: &gtk::Box, app: &Rc<App>, dialog: &gtk::Window) {
+    let a = app.clone();
+    action(
+        page,
+        "Создать локальную копию настроек",
+        move |b| {
+            let ok =
+                Backup::capture(&a).is_some_and(|v| v.store(dir().join("settings.backup.json")));
+            b.set_label(if ok {
+                "Локальная копия сохранена"
+            } else {
+                "Ошибка записи"
+            });
+        },
+    );
+    let d = dialog.downgrade();
+    let a = app.clone();
+    action(
+        page,
+        "Экспортировать настройки в файл…",
+        move |b| {
+            let Some(d) = d.upgrade() else { return };
+            let Some(copy) = Backup::capture(&a) else {
+                return;
+            };
+            let b = b.clone();
+            glib::spawn_future_local(async move {
+                let chooser = gtk::FileDialog::builder()
+                    .initial_name("CloudWave-settings.json")
+                    .build();
+                let Ok(file) = chooser.save_future(Some(&d)).await else {
+                    return;
+                };
+                let ok = file.path().is_some_and(|path| copy.store(path));
+                b.set_label(if ok {
+                    "Файл сохранён"
+                } else {
+                    "Не удалось записать файл"
+                });
+            });
+        },
+    );
+    for (title, source) in [
+        (
+            "Восстановить локальную копию…",
+            Some("settings.backup.json"),
+        ),
+        ("Импортировать настройки из файла…", None),
+        (
+            "Вернуть предыдущие настройки…",
+            Some("settings.before-restore.json"),
+        ),
+    ] {
+        if source == Some("settings.before-restore.json")
+            && !dir().join("settings.before-restore.json").is_file()
+        {
+            continue;
+        }
+        let d = dialog.downgrade();
+        let a = app.clone();
+        action(page, title, move |b| {
+            let Some(d) = d.upgrade() else { return };
+            let a = a.clone();
+            let b = b.clone();
+            glib::spawn_future_local(async move {
+                let path = if let Some(name) = source {
+                    dir().join(name)
+                } else {
+                    let Ok(file) = gtk::FileDialog::new().open_future(Some(&d)).await else {
+                        return;
+                    };
+                    let Some(path) = file.path() else {
+                        b.set_label("Выбери локальный файл");
+                        return;
+                    };
+                    path
+                };
+                let Some(previous) = Backup::capture(&a) else {
+                    return;
+                };
+                let Some(next) = Backup::load(&path, &previous) else {
+                    b.set_label("Копия недоступна или несовместима");
+                    return;
+                };
+                let confirmation = gtk::AlertDialog::builder()
+                    .message("Применить настройки из копии?")
+                    .detail(next.summary())
+                    .buttons(["Отмена", "Применить"])
+                    .cancel_button(0)
+                    .default_button(0)
+                    .build();
+                if confirmation.choose_future(Some(&d)).await != Ok(1) {
+                    return;
+                }
+                if !previous.store(dir().join("settings.before-restore.json")) {
+                    b.set_label("Не удалось создать точку возврата");
+                } else if next.restore(&a) {
+                    d.close();
+                } else {
+                    b.set_label(if previous.restore(&a) {
+                        "Восстановление отменено"
+                    } else {
+                        "Ошибка восстановления. Проверь права записи"
+                    });
+                }
+            });
+        });
+    }
+}
+#[test]
+fn backup_validates_version_and_appearance() {
+    let backup = Backup {
+        version: 1,
+        settings: Settings::default(),
+        theme: "sc-dark".into(),
+        wave: "playable".into(),
+        zoom: 115,
+        discord_id: "1586492884167688345".into(),
+    };
+    let mut json = serde_json::to_value(backup).unwrap();
+    let decode = |v: &serde_json::Value| Backup::decode(&serde_json::to_vec(v).unwrap());
+    let folder = std::env::temp_dir().join(glib::uuid_string_random().as_str());
+    let path = folder.join("settings.backup.json");
+    assert!(write_private(
+        path.clone(),
+        &serde_json::to_vec(&json).unwrap()
+    ));
+    let restored = Backup::decode(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        (
+            restored.theme.as_str(),
+            restored.zoom,
+            restored.wave.as_str()
+        ),
+        ("sc-dark", 115, "playable")
+    );
+    let exported = dir().join("portable.json");
+    assert!(restored.store(exported.clone()));
+    assert_eq!(Backup::load(&exported, &restored).unwrap().zoom, 115);
+    fs::write(&exported, br#"{"eq":[1,2,3,4,5,6,7,8,9,0]}"#).unwrap();
+    let legacy = Backup::load(&exported, &restored).unwrap();
+    assert_eq!(legacy.theme, restored.theme);
+    assert_eq!(legacy.settings.eq[8], 9);
+    fs::write(&exported, br#"{"version":3,"eq":[1,2,3,4,5,6,7,8,9,0]}"#).unwrap();
+    assert!(Backup::load(&exported, &restored).is_none());
+    fs::write(&exported, vec![b' '; 262145]).unwrap();
+    assert!(Backup::load(&exported, &restored).is_none());
+    fs::remove_dir_all(folder).unwrap();
+    let mut partial = json.clone();
+    partial["settings"] = serde_json::json!({});
+    assert!(decode(&partial).is_none());
+    json["version"] = 2.into();
+    assert!(decode(&json).is_none());
+    json["version"] = 1.into();
+    json["theme"] = "unknown".into();
+    assert!(decode(&json).is_none());
+}
 impl Player {
     pub fn configure(&self, f: impl FnOnce(&mut Settings)) {
+        self.configure_checked(f);
+    }
+    fn configure_checked(&self, f: impl FnOnce(&mut Settings)) -> bool {
         let mut s = self.prefs.borrow_mut();
         let old = s.clone();
         f(&mut s);
-        if !save(
-            dir().join("settings.json"),
-            &serde_json::to_vec_pretty(&*s).unwrap(),
-        ) {
-            self.status.set_label("Не удалось сохранить настройки")
-        }
-        if old.cache != s.cache {
-            offline::enforce(self.profile.borrow().clone(), s.cache)
-        }
-        if old.startup != s.startup && !system::startup(s.startup) {
-            self.status.set_label("Ошибка автозапуска")
-        }
         if old.eq != s.eq
             || old.effect != s.effect
             || old.speed != s.speed
@@ -151,10 +429,54 @@ impl Player {
             || old.device != s.device
             || old.gapless != s.gapless
         {
-            if let Some(m) = self.audio() {
-                effects::apply(&m, &s, self.visual.get())
+            if let Some(m) = self.audio()
+                && let Err(error) = effects::apply(&m, &s, self.visual.get())
+            {
+                let restored = effects::apply(&m, &old, self.visual.get()).is_ok();
+                *s = old;
+                self.status.set_label(if restored {
+                    error
+                } else {
+                    "Ошибка звука. Проверь устройство и фильтры"
+                });
+                return false;
             }
         }
+        let startup_changed = old.startup != s.startup;
+        if startup_changed && !system::startup(s.startup) {
+            if let Some(m) = self.audio() {
+                let _ = effects::apply(&m, &old, self.visual.get());
+            }
+            *s = old;
+            self.status.set_label("Ошибка автозапуска");
+            return false;
+        }
+        if !save(
+            dir().join("settings.json"),
+            &serde_json::to_vec_pretty(&*s).unwrap(),
+        ) {
+            if startup_changed {
+                system::startup(old.startup);
+            }
+            self.status.set_label("Не удалось сохранить настройки");
+            if let Some(m) = self.audio() {
+                if let Err(e) = effects::apply(&m, &old, self.visual.get()) {
+                    self.status.set_label(e);
+                }
+            }
+            *s = old;
+            return false;
+        }
+        if old.lastfm != s.lastfm || old.streamer != s.streamer {
+            stats::reset_lastfm();
+        }
+        if old.resume && !s.resume && !cfg!(test) {
+            let _ = fs::remove_file(self.profile.borrow().join("queue.json"));
+        }
+        if old.cache != s.cache {
+            offline::enforce(self.profile.borrow().clone(), s.cache)
+        }
+        true
     }
 }
 fn action(body: &gtk::Box, name: &str, f: impl Fn(&gtk::Button) + 'static) {
@@ -209,7 +531,9 @@ pub fn build(app: &Rc<App>, dialog: &gtk::Window, appearance: gtk::Box, category
         .hexpand(true)
         .build();
     top.append(&search);
-    search.set_tooltip_text(Some("Ctrl+F — найти настройку, Esc — очистить поиск"));
+    search.set_tooltip_text(Some(
+        "Ctrl+F — поиск, Enter — перейти к результату, Esc — очистить",
+    ));
     let names = [
         "Внешний вид",
         "Аудио",
@@ -334,7 +658,13 @@ pub fn build(app: &Rc<App>, dialog: &gtk::Window, appearance: gtk::Box, category
                 .valign(gtk::Align::Center)
                 .build();
             let p = p.clone();
-            w.connect_active_notify(move |w| p.configure(|s| s.$v = w.is_active()));
+            w.connect_active_notify(move |w| {
+                let old = p.prefs.borrow().$v;
+                if old != w.is_active() && !p.configure_checked(|s| s.$v = w.is_active()) {
+                    let value = p.prefs.borrow().$v;
+                    w.set_active(value);
+                }
+            });
             line(&pages[$i], $name, &w);
             w
         }};
@@ -344,7 +674,13 @@ pub fn build(app: &Rc<App>, dialog: &gtk::Window, appearance: gtk::Box, category
             let w = gtk::SpinButton::with_range($a, $b, $step);
             w.set_value(s.$v as f64);
             let p = p.clone();
-            w.connect_value_changed(move |w| p.configure(|s| s.$v = w.value() as _));
+            w.connect_value_changed(move |w| {
+                let old = p.prefs.borrow().$v as f64;
+                if old != w.value() && !p.configure_checked(|s| s.$v = w.value() as _) {
+                    let value = p.prefs.borrow().$v as f64;
+                    w.set_value(value);
+                }
+            });
             line(&pages[$i], $name, &w);
             w
         }};
@@ -368,7 +704,13 @@ pub fn build(app: &Rc<App>, dialog: &gtk::Window, appearance: gtk::Box, category
     fx.set_selected(s.effect);
     fx.set_tooltip_text(Some("DSP Slowed Reverb Nightcore 8D Bass Boost"));
     let pp = p.clone();
-    fx.connect_selected_notify(move |w| pp.configure(|s| s.effect = w.selected()));
+    fx.connect_selected_notify(move |w| {
+        let old = pp.prefs.borrow().effect;
+        if old != w.selected() && !pp.configure_checked(|s| s.effect = w.selected()) {
+            let value = pp.prefs.borrow().effect;
+            w.set_selected(value);
+        }
+    });
     line(&pages[1], "Звуковые эффекты · DSP", &fx);
     num!(1, "Скорость ×", speed, 0.5, 2., 0.05);
     flag!(1, "Нормализация громкости · LUFS", lufs);
@@ -379,7 +721,7 @@ pub fn build(app: &Rc<App>, dialog: &gtk::Window, appearance: gtk::Box, category
     gapless.set_tooltip_text(Some("Доступно при Crossfade 0 секунд"));
     gapless.set_sensitive(fade.value_as_int() == 0);
     fade.connect_value_changed(move |spin| gapless.set_sensitive(spin.value_as_int() == 0));
-    flag!(1, "Продолжать с последней позиции", resume);
+    flag!(1, "Восстанавливать очередь и позицию при запуске", resume);
     flag!(1, "Автоволна после очереди", radio);
     let account = column(12);
     app.account_controls(&account, dialog);
@@ -397,6 +739,9 @@ pub fn build(app: &Rc<App>, dialog: &gtk::Window, appearance: gtk::Box, category
         },
     );
     num!(3, "Офлайн-кэш · ГБ", cache, 1., 100., 1.);
+    let usage = label("Читаем кэш…", "subtitle");
+    offline::usage(p.profile.borrow().clone(), &usage);
+    pages[3].append(&usage);
     let d = dialog.downgrade();
     let a = app.clone();
     action(
@@ -462,10 +807,21 @@ pub fn build(app: &Rc<App>, dialog: &gtk::Window, appearance: gtk::Box, category
     discord::settings(&discord_panel, p);
     pages[5].append(&discord_panel);
     flag!(5, "Скробблинг Last.fm", lastfm);
-    pages[5].append(&label(
-        "Для Last.fm нужны LASTFM_API_KEY, LASTFM_SECRET и LASTFM_SESSION.",
-        "subtitle",
-    ));
+    let lastfm = label(&stats::lastfm_status(&s), "subtitle");
+    lastfm.set_wrap(true);
+    pages[5].append(&lastfm);
+    let status = lastfm.downgrade();
+    let lastfm_player = p.clone();
+    glib::timeout_add_seconds_local(2, move || {
+        let Some(label) = status.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        let text = stats::lastfm_status(&lastfm_player.prefs.borrow());
+        if label.text() != text.as_str() {
+            label.set_label(&text)
+        }
+        glib::ControlFlow::Continue
+    });
     flag!(5, "Тексты LRCLIB", lyrics);
     flag!(5, "Streamer Mode · скрыть личные данные", streamer);
     flag!(5, "OBS · текстовый источник", obs);
@@ -487,44 +843,7 @@ pub fn build(app: &Rc<App>, dialog: &gtk::Window, appearance: gtk::Box, category
     let updates = column(12);
     updater::settings(app, &updates);
     pages[7].append(&updates);
-    let backup = dir().join("settings.backup.json");
-    let file = backup.clone();
-    let pp = p.clone();
-    action(
-        &pages[8],
-        "Создать резервную копию настроек",
-        move |b| {
-            b.set_label(
-                if save(
-                    file.clone(),
-                    &serde_json::to_vec(&*pp.prefs.borrow()).unwrap(),
-                ) {
-                    "Копия сохранена"
-                } else {
-                    "Ошибка записи"
-                },
-            )
-        },
-    );
-    let pp = p.clone();
-    let d = dialog.downgrade();
-    action(
-        &pages[8],
-        "Восстановить настройки",
-        move |b| {
-            if let Some(v) = fs::read(&backup)
-                .ok()
-                .and_then(|v| serde_json::from_slice::<Settings>(&v).ok())
-            {
-                pp.configure(|s| *s = v.clean());
-                if let Some(d) = d.upgrade() {
-                    d.close()
-                }
-            } else {
-                b.set_label("Нет читаемой копии")
-            }
-        },
-    );
+    backup_actions(&pages[8], app, dialog);
     let log = gtk::Expander::builder().label("Журнал событий").build();
     let events = label(
         &fs::read_to_string(dir().join("events.log")).unwrap_or_else(|_| "Журнал пуст".into()),
@@ -599,6 +918,15 @@ pub fn build(app: &Rc<App>, dialog: &gtk::Window, appearance: gtk::Box, category
         nav,
         move |e| update(nav.selected(), &e.text())
     ));
+    search.connect_activate(glib::clone!(
+        #[weak]
+        body,
+        move |entry| {
+            if !entry.text().trim().is_empty() {
+                body.child_focus(gtk::DirectionType::TabForward);
+            }
+        }
+    ));
     menu.connect_row_selected(glib::clone!(
         #[weak]
         nav,
@@ -670,8 +998,11 @@ fn settings_round_trip_and_range_guards() {
         paused: true,
         ..Default::default()
     };
-    let bytes = serde_json::to_vec(&s).unwrap();
-    let copy = serde_json::from_slice::<Settings>(&bytes).unwrap().clean();
+    let file = dir().join("settings.json");
+    assert!(save(file.clone(), &serde_json::to_vec(&s).unwrap()));
+    let copy = Settings::read();
+    assert!(!save(file.join("blocked"), b"invalid"));
+    assert_eq!(Settings::read().eq, s.eq);
     assert_eq!(copy.eq, s.eq);
     assert_eq!(copy.cache, 20);
     assert_eq!(copy.fade, 12);

@@ -470,8 +470,8 @@ fn check(app: &Rc<App>, manual: bool) {
                     .as_ref()
                     .is_none_or(|old| old.version != update.version);
                 state.candidate.replace(Some(update));
-                if mode == Mode::Auto {
-                    start(&app);
+                if mode == Mode::Auto && !app.player.playback_pending() {
+                    start(&app, false);
                     return;
                 }
                 if !manual
@@ -489,7 +489,7 @@ fn check(app: &Rc<App>, manual: bool) {
     });
 }
 
-fn start(app: &Rc<App>) {
+fn start(app: &Rc<App>, confirmed: bool) {
     let state = &app.updater;
     let Some(update) = state.candidate.borrow().clone() else {
         return;
@@ -526,6 +526,15 @@ fn start(app: &Rc<App>) {
             return;
         }
         drop(prefs);
+        if !confirmed && app.player.playback_pending() && ready.is_ok() {
+            state
+                .status
+                .replace("Играет музыка. Обновление отложено до следующей проверки.".into());
+            return;
+        }
+        if ready.is_ok() {
+            app.player.save_queue();
+        }
         match ready.and_then(install) {
             Err(e) => {
                 state.status.replace(e.into());
@@ -579,7 +588,7 @@ pub fn settings(app: &Rc<App>, page: &gtk::Box) {
     selectors.append(&mode);
     page.append(&selectors);
     let info = label(
-        "В режиме «Авто в фоне» приложение перезапустится после проверки и установки новой версии.",
+        "Автообновление откладывается, пока играет музыка. Вручную можно установить в любой момент.",
         "subtitle",
     );
     info.set_max_width_chars(55);
@@ -614,7 +623,7 @@ pub fn settings(app: &Rc<App>, page: &gtk::Box) {
     let weak = Rc::downgrade(app);
     install_button.connect_clicked(move |_| {
         if let Some(a) = weak.upgrade() {
-            start(&a)
+            start(&a, true)
         }
     });
     let status = label("", "subtitle");

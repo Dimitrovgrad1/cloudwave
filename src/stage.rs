@@ -161,7 +161,12 @@ fn visual(p: &Player, on: bool) {
     if p.visual.replace(on) != on
         && let Some(m) = p.audio()
     {
-        let _ = m.set_property("af", effects::chain(&p.prefs.borrow(), on).as_str());
+        if m.set_property("af", effects::chain(&p.prefs.borrow(), on).as_str())
+            .is_err()
+        {
+            p.visual.set(!on);
+            p.status.set_label("Не удалось переключить спектр");
+        }
     }
 }
 fn open(a: &Rc<App>, mode: Mode, like: Option<gtk::Button>) {

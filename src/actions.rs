@@ -61,13 +61,12 @@ impl App {
                     #[weak]
                     app,
                     move |b| {
-                        if app
-                            .player
-                            .audio()
-                            .as_ref()
-                            .is_some_and(|m| m.set_property("audio-device", name.as_str()).is_ok())
-                        {
+                        if app.player.audio().is_some() {
                             app.player.configure(|s| s.device = name.clone());
+                            if app.player.prefs.borrow().device != name {
+                                b.set_label("Выход недоступен");
+                                return;
+                            }
                             if let Some(out) = picker.upgrade() {
                                 out.set_label(&desc.chars().take(24).collect::<String>());
                                 out.set_tooltip_text(Some(&desc));
@@ -96,6 +95,26 @@ impl App {
             None,
             false,
         );
+        let remove = glyph_button("list-remove-symbolic", "Убрать из очереди", "bare");
+        remove.set_sensitive(self.player.queue().is_some_and(|(_, index)| index != i));
+        line.append(&remove);
+        remove.connect_clicked(glib::clone!(
+            #[weak(rename_to=app)]
+            self,
+            #[strong]
+            songs,
+            move |_| {
+                let Some((old, index)) = app.player.queue() else {
+                    return;
+                };
+                if !Rc::ptr_eq(&old, &songs) || i == index {
+                    return;
+                }
+                let mut list = (*old).clone();
+                list.remove(i);
+                app.edit_queue(old, index, Rc::new(list), index - usize::from(i < index));
+            }
+        ));
         let drag = gtk::DragSource::new();
         drag.set_actions(gdk::DragAction::MOVE);
         drag.set_content(Some(&gdk::ContentProvider::for_value(
@@ -152,7 +171,9 @@ impl App {
                 pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
                 let actions = column(4);
                 pop.set_child(Some(&actions));
-                for title in ["Радио по треку", "👎 Меньше такого"] {
+                for (feedback, title) in
+                    [(false, "Радио по треку"), (true, app.feedback_label(&song))]
+                {
                     let b = gtk::Button::with_label(title);
                     actions.append(&b);
                     b.connect_clicked(glib::clone!(
@@ -164,7 +185,7 @@ impl App {
                         song,
                         move |_| {
                             pop.popdown();
-                            if title.starts_with('👎') {
+                            if feedback {
                                 app.less(&song)
                             } else {
                                 app.radio(&song)
@@ -382,7 +403,16 @@ impl App {
                 let Some(song) = app.player.song() else {
                     return;
                 };
-                let less = gtk::Button::with_label("👎 Меньше такого");
+                if !app.player.prefs.borrow().streamer
+                    && let Some(reason) = app.mix_reason()
+                {
+                    let source = label(&format!("Источник · {reason}"), "subtitle");
+                    source.set_max_width_chars(34);
+                    source.set_wrap(true);
+                    source.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                    body.append(&source);
+                }
+                let less = gtk::Button::with_label(app.feedback_label(&song));
                 body.append(&less);
                 less.connect_clicked(glib::clone!(
                     #[weak]
@@ -391,8 +421,7 @@ impl App {
                     song,
                     move |b| {
                         app.less(&song);
-                        b.set_label("Учтено");
-                        b.set_sensitive(false)
+                        b.set_label(app.feedback_label(&song));
                     }
                 ));
                 if song.url.scheme() == "file" {

@@ -246,10 +246,15 @@ pub fn chain(s: &settings::Settings, visual: bool) -> String {
     }
     af.join(",")
 }
-pub fn apply(m: &libmpv2::Mpv, s: &settings::Settings, visual: bool) {
-    let _ = m.set_property("audio-device", s.device.as_str());
-    let _ = m.set_property("audio-pitch-correction", !matches!(s.effect, 1 | 2));
-    let _ = m.set_property("speed", s.rate());
-    let _ = m.set_property("gapless-audio", if s.gapless { "yes" } else { "no" });
-    let _ = m.set_property("af", chain(s, visual).as_str());
+pub fn apply(m: &libmpv2::Mpv, s: &settings::Settings, visual: bool) -> Result<(), &'static str> {
+    m.set_property("audio-device", s.device.as_str())
+        .map_err(|_| "Устройство вывода недоступно")?;
+    m.set_property("audio-pitch-correction", !matches!(s.effect, 1 | 2))
+        .map_err(|_| "Не удалось изменить высоту звука")?;
+    m.set_property("speed", s.rate())
+        .map_err(|_| "Не удалось изменить скорость")?;
+    m.set_property("gapless-audio", if s.gapless { "yes" } else { "no" })
+        .map_err(|_| "Не удалось применить Gapless")?;
+    m.set_property("af", chain(s, visual).as_str())
+        .map_err(|_| "Не удалось применить аудиофильтры")
 }

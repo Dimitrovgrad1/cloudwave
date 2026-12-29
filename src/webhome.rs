@@ -80,6 +80,23 @@ fn card(
 ) -> (gtk::Button, gtk::Button) {
     let b = gtk::Button::new();
     b.add_css_class("mix");
+    b.set_tooltip_text(Some(&format!("{title}\n{sub}")));
+    let focus = gtk::EventControllerFocus::new();
+    focus.connect_enter(glib::clone!(
+        #[weak]
+        items,
+        #[weak]
+        b,
+        move |_| {
+            let Some(view) = items.ancestor(gtk::ScrolledWindow::static_type())
+                .and_downcast::<gtk::ScrolledWindow>() else { return };
+            if let Some(bounds) = b.compute_bounds(&items) {
+                let left = f64::from(bounds.x());
+                view.hadjustment().clamp_page(left, left + f64::from(bounds.width()));
+            }
+        }
+    ));
+    b.add_controller(focus);
     let info = column(2);
     cover.set_size_request(SIDE, SIDE);
     cover.set_margin_bottom(5);
@@ -541,7 +558,9 @@ fn discover_window() {
             Some(serde_json::from_value(serde_json::json!({"username":"Alex"})).unwrap());
         app.account.borrow_mut().pages.insert(LIKES.into(), page);
         super::populate(&app);
-        win.set_default_size(1440, 900);
+        win.set_visible(false);
+        win.set_default_size(1180, 740);
+        win.present();
         let native = app.landing.first_child().unwrap();
         let web = app.landing.last_child().unwrap();
         fn headings(widget: &gtk::Widget, output: &mut Vec<String>) {
@@ -553,6 +572,13 @@ fn discover_window() {
             for child in std::iter::successors(widget.first_child(), |c| c.next_sibling()) {
                 headings(&child, output);
             }
+        }
+        fn last_card(w: &gtk::Widget) -> Option<gtk::Widget> {
+            if w.has_css_class("mix") && w.is_mapped() {
+                return Some(w.clone());
+            }
+            std::iter::successors(w.last_child(), |c| c.prev_sibling())
+                .find_map(|child| last_card(&child))
         }
         let generation = app.player.generation_id();
         glib::MainContext::default().block_on(async {
@@ -572,13 +598,18 @@ fn discover_window() {
             ] {
                 let name = style;
                 let style = if let Some(base) = name.strip_suffix("-narrow") {
+                    win.set_visible(false);
                     win.set_default_size(900, 600);
+                    win.present();
                     base
                 } else {
                     name
                 };
                 design::apply(&win, style);
                 pause().await;
+                if name.ends_with("-narrow") {
+                    assert_eq!((win.width(), win.height()), (900, 600));
+                }
                 let is_web = matches!(style, "classic" | "sc-dark");
                 assert_eq!(web.is_mapped(), is_web);
                 let mut titles = vec![];
@@ -629,6 +660,18 @@ fn discover_window() {
                 }
             }
         });
+        let row = web.first_child().unwrap().first_child().unwrap();
+        let card = last_card(&row).expect("recommendations must contain cards");
+        let view = card.ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>().unwrap();
+        let adj = view.hadjustment();
+        assert!(adj.upper() > adj.page_size());
+        assert!(card.grab_focus());
+        glib::MainContext::default().block_on(glib::timeout_future(std::time::Duration::from_millis(450)));
+        let bounds = card.compute_bounds(&card.parent().unwrap()).unwrap();
+        let right = f64::from(bounds.x() + bounds.width());
+        assert!(right <= adj.value() + adj.page_size() + 1.,
+            "right={right}, scroll={}, visible={}, total={}", adj.value(), adj.page_size(), adj.upper());
         win.close();
     });
 }

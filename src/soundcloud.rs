@@ -258,7 +258,7 @@ pub enum CatalogItem {
     Playlist(Playlist),
 }
 
-fn track_id(urn: &str) -> Result<u64, String> {
+pub(crate) fn track_id(urn: &str) -> Result<u64, String> {
     urn.strip_prefix("soundcloud:tracks:")
         .unwrap_or(urn)
         .parse()

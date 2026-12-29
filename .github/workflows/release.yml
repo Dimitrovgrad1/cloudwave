@@ -1,6 +1,8 @@
 name: CloudWave Release
 on:
+  pull_request:
   push:
+    branches: [main]
     tags: ['v*.*.*']
   workflow_dispatch:
 
@@ -12,7 +14,7 @@ env:
   CARGO_TERM_COLOR: always
 
 concurrency:
-  group: cloudwave-release-${{ github.sha }}
+  group: cloudwave-release-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
@@ -41,7 +43,17 @@ jobs:
             mingw-w64-ucrt-x86_64-ntldd
             mingw-w64-ucrt-x86_64-python
             mingw-w64-ucrt-x86_64-python-certifi
+      - name: Test Windows
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          cargo test --locked --no-run
+          loader=$(find target/debug/build -path '*/out/x64/WebView2Loader.dll' -print -quit)
+          test -f "$loader"
+          export PATH="$PWD/$(dirname "$loader"):$PATH"
+          cargo test --locked -- --test-threads=1
       - name: Locate Inno Setup
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           $compiler = Get-Command ISCC.exe -ErrorAction SilentlyContinue
@@ -52,6 +64,7 @@ jobs:
             }
           }
       - name: Build and collect the Windows runtime
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         shell: msys2 {0}
         run: |
           set -euo pipefail
@@ -60,6 +73,7 @@ jobs:
           cargo build --release --locked
           ./packaging/windows.sh target/release/cloudwave.exe
       - uses: actions/upload-artifact@v7
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         with:
           name: windows
           path: |
@@ -89,14 +103,16 @@ jobs:
           cargo check --locked
           cargo test --locked
           node auth/test.mjs
-          for test in mix_window offline_window long_playlist switching_cost edit_import stage3_queue discover_window embedded_window browser_player_switches_layout; do
+          for test in mix_window offline_window long_playlist switching_cost edit_import stage3_queue queue_restart queue_and_wrapped_window discover_window embedded_window browser_player_switches_layout; do
             dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" cargo test --locked "$test" -- --ignored
           done
       - name: Build Linux archive
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         run: |
           cargo build --release --locked
           ./packaging/linux.sh target/release/cloudwave
       - uses: actions/upload-artifact@v7
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         with:
           name: linux
           path: dist/*_linux_x64.tar.gz
@@ -104,6 +120,7 @@ jobs:
           compression-level: 0
 
   release:
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     needs: [windows, linux]
     runs-on: ubuntu-latest
     permissions:

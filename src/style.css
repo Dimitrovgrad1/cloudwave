@@ -235,10 +235,16 @@ window.cloudwave.stage .current-line {color:#ff9158;font-size:23px;font-weight:8
 window.cloudwave.stage .subtitle {color:#cccad6;}
 .page.preferences-section {padding: 10px 14px 18px;}
 .preferences-section entry.error {outline: 1px solid #e97872;}
-.cloudwave.preferences .navigation-sidebar {background:transparent; padding: 2px;}
+.cloudwave headerbar.titlebar {background: #222; color: #fafafa; text-shadow: none;}
+.cloudwave.light headerbar.titlebar {background: #eee; color: #111;}
+.cloudwave headerbar.titlebar label {color: inherit;}
+.cloudwave.preferences .navigation-sidebar {background:transparent; color: #fafafa; padding: 2px;}
+.cloudwave.light.preferences .navigation-sidebar {color: #111;}
+.cloudwave.preferences .navigation-sidebar row:hover:not(:selected) {background: alpha(currentColor, 0.1);}
 .cloudwave.preferences .navigation-sidebar row {padding: 10px 12px; margin-bottom: 3px; border-radius: 9px;}
 .cloudwave.preferences .navigation-sidebar row:not(:selected) {color:inherit;}
-.cloudwave.preferences .navigation-sidebar row:selected {font-weight: 700;}
+.cloudwave.preferences .navigation-sidebar row:selected {background: #eee; color: #111; font-weight: 700;}
+.cloudwave.light.preferences .navigation-sidebar row:selected {background: #222; color: #fafafa;}
 .cloudwave.preferences .pref-row {min-height: 34px; padding: 3px 0;}
 .cloudwave.preferences .pref-row .track-title {font-weight: 550;}
 .cloudwave.preferences .preferences-section {padding: 8px 16px 18px; border-radius: 12px;}
@@ -247,3 +253,5 @@ window.cloudwave.stage .subtitle {color:#cccad6;}
 .cloudwave.preferences .pref-heading {font-size: 17px; font-weight: 650;}
 .cloudwave.preferences .preferences-section .section-title {font-size: 20px; letter-spacing: -0.4px;}
 .cloudwave.preferences .preferences-section > .section-title:first-child {font-size: 25px;}
+
+.cloudwave .wrapped-tabs button:checked { box-shadow: inset 0 -3px currentColor; }

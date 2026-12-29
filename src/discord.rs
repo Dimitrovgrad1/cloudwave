@@ -14,13 +14,13 @@ use std::fs::File as UnixStream;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-fn valid(id: &str) -> bool {
+pub fn valid(id: &str) -> bool {
     (17..=20).contains(&id.len())
         && id.bytes().all(|c| c.is_ascii_digit())
         && id.parse::<u64>().is_ok_and(|v| v > 0)
 }
 fn config() -> PathBuf {
-    glib::user_config_dir().join("cloudwave/discord")
+    settings::dir().join("discord")
 }
 
 pub struct Presence {
@@ -182,6 +182,16 @@ impl Presence {
             }),
             status: Arc::new(Mutex::new("Отключено")),
         }
+    }
+    pub fn app_id(&self) -> String {
+        self.id.borrow().clone()
+    }
+    pub fn restore(&self, id: String) -> bool {
+        if !valid(&id) || !settings::save(config(), id.as_bytes()) {
+            return false;
+        }
+        self.id.replace(id);
+        true
     }
     pub fn reset(&self) {
         self.id.replace(default_id());

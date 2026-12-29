@@ -38,7 +38,7 @@ impl App {
         self.guest
             .set(user.is_none() && self.relay_host.borrow().is_some());
         self.set_api_ready(self.api_enabled.get());
-        self.player.stop();
+        self.player.reset_profile();
         self.covers.pending.borrow_mut().clear();
         self.covers.ready.borrow_mut().clear();
         let mut dir = glib::user_data_dir().join("cloudwave");
@@ -47,6 +47,7 @@ impl App {
         }
         self.player.profile.replace(dir.clone());
         self.store.open(dir.join("mixes.json"));
+        self.player.restore_queue();
         self.library
             .replace(Library::open(dir.join("bookmarks.json")));
         self.history

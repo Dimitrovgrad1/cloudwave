@@ -35,7 +35,7 @@ fn scaled_css(css: &str, percent: i32) -> String {
 
 impl Layout {
     pub fn new(persist: bool) -> Self {
-        let path = persist.then(|| glib::user_config_dir().join("cloudwave/zoom"));
+        let path = persist.then(|| settings::dir().join("zoom"));
         let percent = path
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -58,16 +58,19 @@ impl Layout {
     pub fn percent(&self) -> i32 {
         self.percent.get()
     }
-    pub fn set(&self, p: i32) {
+    pub fn set(&self, p: i32) -> bool {
         let p = p.clamp(80, 120);
-        if self.percent.replace(p) == p {
-            return;
+        if self.percent.get() == p {
+            return true;
         }
+        if let Some(path) = &self.path
+            && !settings::save(path.clone(), p.to_string().as_bytes())
+        {
+            return false;
+        }
+        self.percent.set(p);
         self.provider.load_from_data(&scaled_css(&design::css(), p));
-        if let Some(path) = &self.path {
-            let _ = std::fs::create_dir_all(path.parent().unwrap())
-                .and_then(|_| std::fs::write(path, p.to_string()));
-        }
+        true
     }
 }
 
