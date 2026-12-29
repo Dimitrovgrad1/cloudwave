@@ -1268,7 +1268,7 @@ mod tests {
         response
     }
     #[test]
-    #[ignore = "Explicit user consent required. Interactive official browser, /me only, no storage"]
+    #[ignore = "Explicit user consent required. Interactive browser, optional read-only library probe, no storage"]
     fn interactive_profile_probe() -> Result<(), String> {
         let config = bundled()?;
         let mut session = Session::new(Credentials {
@@ -1286,7 +1286,25 @@ mod tests {
         let (profile, _) = session.sign_in(&code, &verifier, false)?;
         assert!(profile.id().is_some() && !session.remember && !session.pending_profile());
         reply.success();
-        eprintln!("Профиль подтверждён, сеанс в памяти закрыт");
+        eprintln!("Профиль подтверждён");
+        if std::env::var("CW_PROBE_LIBRARY").as_deref() == Ok("1") {
+            let mut failed = false;
+            for (name, path) in [("Лайки", crate::account::LIKES), ("Плейлисты", crate::account::SETS)] {
+                match session.page(path, None) {
+                    Ok(_) => eprintln!("{name} · первая страница загружена"),
+                    Err(error) => {
+                        eprintln!("{name} · {error}");
+                        failed = true;
+                    }
+                }
+                assert!(session.profile().and_then(|u| u.id()) == profile.id());
+            }
+            if failed {
+                return Err("Не все разделы доступны. Профиль остался авторизован.".into());
+            }
+        }
+        drop(session);
+        eprintln!("Сеанс в памяти закрыт");
         Ok(())
     }
 
