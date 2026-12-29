@@ -57,7 +57,9 @@ def imports(path, prefix):
     else:
         cmd = ["objdump", "-p", path]
         pattern = r"^\s*DLL Name: ([^\s/\\]+\.dll)"
-    output = subprocess.check_output(cmd, errors="replace", text=True)
+    # objdump translates "DLL Name" when the build host uses another locale.
+    output = subprocess.check_output(cmd, errors="replace", text=True,
+                                     env={**os.environ, "LC_ALL": "C"})
     names = re.findall(pattern, output, re.I | re.M)
     if not names and path.suffix.lower() == ".exe":
         raise RuntimeError(f"No imports detected in {path}")
