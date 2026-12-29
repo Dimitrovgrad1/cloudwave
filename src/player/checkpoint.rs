@@ -102,17 +102,14 @@ impl Snapshot {
     }
 }
 impl Player {
-    pub fn save_queue(&self) {
-        if cfg!(test) {
-            return;
-        }
-        self.save_to(&self.profile.borrow().join("queue.json"));
+    pub fn save_queue(&self) -> bool {
+        cfg!(test) || self.save_to(&self.profile.borrow().join("queue.json"))
     }
-    fn save_to(&self, path: &Path) {
+    fn save_to(&self, path: &Path) -> bool {
         if !self.prefs.borrow().resume || self.prefs.borrow().streamer {
-            return;
+            return true;
         }
-        let Some(song) = self.song() else { return };
+        let Some(song) = self.song() else { return true };
         let (songs, index) = self
             .queue()
             .filter(|(v, i)| v.get(*i).is_some_and(|s| s.url == song.url))
@@ -142,7 +139,9 @@ impl Player {
             bytes.len() as u64 <= LIMIT && crate::settings::write_private(path.into(), &bytes)
         }) {
             crate::system::event("Не удалось сохранить очередь");
+            return false;
         }
+        true
     }
     pub fn restore_queue(self: &Rc<Self>) {
         if cfg!(test) {
@@ -223,10 +222,11 @@ mod tests {
             src.shuffle.set_active(true);
             src.repeat.set_active(true);
             let path = folder.join("queue.json");
-            src.save_to(&path);
+            assert!(src.save_to(&path));
             assert!(!path.exists());
             src.prefs.borrow_mut().resume = true;
-            src.save_to(&path);
+            assert!(!src.save_to(&folder.join("1.wav/queue.json")));
+            assert!(src.save_to(&path));
             let player = Player::new(Default::default());
             player.prefs.borrow_mut().resume = true;
             player.profile.replace(folder.clone());

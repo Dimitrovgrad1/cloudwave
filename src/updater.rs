@@ -399,14 +399,25 @@ fn download(update: &Update, progress: &Progress) -> Result<Staged> {
 fn install(staged: Staged) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe().map_err(|_| IO)?;
+    replace_binary(staged, &exe, |path| Err(Command::new(path).exec()))
+}
+
+#[cfg(target_os = "linux")]
+fn replace_binary(
+    staged: Staged,
+    exe: &std::path::Path,
+    restart: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> Result<()> {
     let backup = exe.with_file_name(".cloudwave-previous");
     let link = staged.0.with_extension("old");
-    fs::hard_link(&exe, &link).map_err(|_| IO)?;
+    fs::hard_link(exe, &link).map_err(|_| IO)?;
     let old = Staged(link);
     fs::rename(&old.0, &backup).map_err(|_| IO)?;
-    fs::rename(&staged.0, &exe).map_err(|_| IO)?;
+    fs::rename(&staged.0, exe).map_err(|_| IO)?;
     // exec preserves the process ID and avoids a race with single-instance activation.
-    let _ = Command::new(&exe).exec();
+    if restart(exe).is_ok() {
+        return Ok(());
+    }
     fs::rename(backup, exe).map_err(|_| IO)?;
     Err("Перезапуск не удался, предыдущая версия восстановлена.")
 }
@@ -533,8 +544,11 @@ fn start(app: &Rc<App>, confirmed: bool) {
                 .replace("Играет музыка. Обновление отложено до следующей проверки.".into());
             return;
         }
-        if ready.is_ok() {
-            app.player.save_queue();
+        if ready.is_ok() && !app.player.save_queue() {
+            state.status.replace(
+                "Не удалось сохранить очередь. Проверь место на диске и права записи, затем повтори обновление.".into(),
+            );
+            return;
         }
         match ready.and_then(install) {
             Err(e) => {
@@ -701,6 +715,44 @@ mod tests {
             windows: asset,
         }
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn install_and_rollback_preserve_profile_files() {
+        let dir = std::env::temp_dir().join(glib::uuid_string_random().as_str());
+        fs::create_dir(&dir).unwrap();
+        let exe = dir.join("cloudwave");
+        let backup = dir.join(".cloudwave-previous");
+        let files = [
+            "settings.json",
+            "queue.json",
+            "session.json",
+            "bookmarks.json",
+        ];
+        for file in files {
+            fs::write(dir.join(file), file).unwrap();
+        }
+        fs::write(&exe, b"old version").unwrap();
+        let restart = |path: &std::path::Path| Command::new(path).status().map(|_| ());
+        let (bad, handle) = Staged::create(&dir, "new").unwrap();
+        drop(handle);
+        assert!(
+            replace_binary(bad, &exe, restart)
+                .unwrap_err()
+                .contains("восстановлена")
+        );
+        assert_eq!(fs::read(&exe).unwrap(), b"old version");
+        let (good, handle) = Staged::create(&dir, "new").unwrap();
+        drop(handle);
+        fs::copy("/bin/true", &good.0).unwrap();
+        replace_binary(good, &exe, restart).unwrap();
+        assert_eq!(fs::read(backup).unwrap(), b"old version");
+        assert_eq!(fs::read(exe).unwrap(), fs::read("/bin/true").unwrap());
+        for file in files {
+            assert_eq!(fs::read_to_string(dir.join(file)).unwrap(), file);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     #[ignore = "GitHub Releases, download and verify only; no installation"]
     fn github_staged_update() {

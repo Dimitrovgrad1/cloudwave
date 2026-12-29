@@ -3,6 +3,8 @@ use super::*;
 use reqwest::blocking::{Client, RequestBuilder};
 use serde_json::{Value, json};
 use std::io::Read;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const ROOT: &str = "https://api.spotify.com/v1";
 fn begin(upload: bool) -> Result<(oauth::Login, String), String> {
@@ -61,10 +63,14 @@ impl Api {
         reply.spotify(token.is_ok());
         Ok(Self(client, token?))
     }
-    fn playlist(&self, id: &str, title: String) -> Result<List, String> {
+    fn playlist(&self, id: &str, title: String, stop: &AtomicBool) -> Result<List, String> {
         let mut items = Vec::new();
         let mut offset = 0;
+        let mut total = None;
         loop {
+            if stop.load(Ordering::Acquire) {
+                return Err("Импорт отменён".into());
+            }
             let page = json_request(
                 self.0
                     .get(format!(
@@ -72,18 +78,14 @@ impl Api {
                     ))
                     .bearer_auth(&self.1),
             )?;
-            let n = page["items"]
-                .as_array()
-                .ok_or("Spotify не вернул список")?
-                .len();
-            items.extend(files::parse_json(&page));
-            if page["next"].is_null() {
-                break;
+            let next = next_offset(&page, offset, &mut total)?;
+            let tracks = files::parse_json(&page);
+            if tracks.len() != page["items"].as_array().unwrap().len() {
+                return Err("В Spotify есть недоступные записи. Для частичного импорта открой файл экспорта.".into());
             }
-            offset += n;
-            if n == 0 || offset >= 10000 {
-                return Err("Не удалось получить весь плейлист Spotify".into());
-            }
+            items.extend(tracks);
+            let Some(next) = next else { break };
+            offset = next;
         }
         if items.is_empty() {
             return Err("Нет доступных записей Spotify".into());
@@ -98,9 +100,18 @@ impl Api {
         })
     }
 
-    fn export(&self, list: List) -> Result<String, String> {
+    fn search(
+        &self,
+        list: &List,
+        cancel: &AtomicBool,
+        checked: &AtomicUsize,
+    ) -> Result<Vec<String>, String> {
         let mut uris = Vec::new();
-        for entry in &list.items {
+        for (index, entry) in list.items.iter().enumerate() {
+            if cancel.load(Ordering::Acquire) {
+                return Err("Перенос отменён".into());
+            }
+            checked.store(index, Ordering::Relaxed);
             let (artist, title) = transfer::parts(entry);
             if artist.is_empty() {
                 continue;
@@ -120,11 +131,15 @@ impl Api {
         if uris.is_empty() {
             return Err("Точных совпадений в Spotify нет. Плейлист не создан.".into());
         }
+        Ok(uris)
+    }
+
+    fn export(&self, title: String, total: usize, uris: Vec<String>) -> Result<String, String> {
         let created = json_request(
             self.0
                 .post(format!("{ROOT}/me/playlists"))
                 .bearer_auth(&self.1)
-                .json(&json!({"name":list.name,"public":false})),
+                .json(&json!({"name":title,"public":false})),
         )?;
         let id = created["id"]
             .as_str()
@@ -146,9 +161,34 @@ impl Api {
             sent += batch.len();
         }
         Ok(format!(
-            "Приватный плейлист Spotify · добавлено {sent} из {}",
-            list.items.len()
+            "Приватный плейлист Spotify · добавлено {sent} из {total}"
         ))
+    }
+}
+
+// Follow offsets on the fixed Spotify endpoint, never a URL from a response.
+fn next_offset(
+    page: &Value,
+    offset: usize,
+    total: &mut Option<u64>,
+) -> Result<Option<usize>, String> {
+    let bad = "Spotify вернул неполный или изменившийся список. Повтори импорт.";
+    let count = page["items"].as_array().ok_or(bad)?.len();
+    let size = page["total"].as_u64().ok_or(bad)?;
+    let end = offset.checked_add(count).ok_or(bad)?;
+    if page["offset"].as_u64() != Some(offset as u64)
+        || *total.get_or_insert(size) != size
+        || size > 10000
+        || count > 50
+    {
+        return Err(bad.into());
+    }
+    match page.get("next") {
+        Some(Value::Null) if end as u64 == size => Ok(None),
+        Some(Value::String(next)) if !next.is_empty() && count > 0 && (end as u64) < size => {
+            Ok(Some(end))
+        }
+        _ => Err(bad.into()),
     }
 }
 
@@ -181,6 +221,7 @@ pub(in crate::import) fn import_button(
     name: &gtk::Entry,
     status: &gtk::Label,
 ) {
+    let active = Rc::new(RefCell::new(None::<Arc<AtomicBool>>));
     let b = gtk::Button::with_label("Войти в Spotify");
     b.set_tooltip_text(Some(
         "Вставь ссылку своего приватного плейлиста и разреши чтение в браузере",
@@ -196,6 +237,12 @@ pub(in crate::import) fn import_button(
         #[weak]
         status,
         move |b| {
+            if let Some(flag) = active.borrow().as_ref() {
+                flag.store(true, Ordering::Release);
+                status.set_label("Отменяем импорт Spotify…");
+                b.set_sensitive(false);
+                return;
+            }
             let buf = input.buffer();
             let text = buf.text(&buf.start_iter(), &buf.end_iter(), false);
             let Some(url) =
@@ -218,13 +265,29 @@ pub(in crate::import) fn import_button(
             };
             let title = name.text().trim().to_owned();
             let dir = app.list_dir();
-            b.set_sensitive(false);
+            let stop = login.0.cancel.clone();
+            active.replace(Some(stop.clone()));
+            let active = active.clone();
+            let hidden = status.connect_unmap({
+                let stop = stop.clone();
+                move |_| stop.store(true, Ordering::Release)
+            });
+            b.set_label("Отменить импорт");
             status.set_label("Разреши чтение плейлиста в браузере");
             let b = b.clone();
             glib::spawn_future_local(async move {
+                let flag = stop.clone();
                 let result =
-                    gio::spawn_blocking(move || Api::connect(login)?.playlist(&id, title)).await;
+                    gio::spawn_blocking(move || Api::connect(login)?.playlist(&id, title, &flag))
+                        .await;
+                active.take();
+                status.disconnect(hidden);
+                b.set_label("Войти в Spotify");
                 b.set_sensitive(true);
+                if stop.load(Ordering::Acquire) {
+                    status.set_label("Импорт Spotify отменён");
+                    return;
+                }
                 if dir != app.list_dir() || status.root().is_none() {
                     return;
                 }
@@ -238,40 +301,114 @@ pub(in crate::import) fn import_button(
     ));
 }
 
-pub(super) fn export_button(bar: &gtk::Box, data: &Rc<RefCell<List>>, status: &gtk::Label) {
-    let b = gtk::Button::with_label("Создать приватный плейлист Spotify");
-    b.set_tooltip_text(Some(
-        "Передать Spotify названия и исполнителей для поиска точных совпадений",
-    ));
+pub(super) fn export_button(
+    bar: &gtk::Box,
+    popup: &gtk::Popover,
+    header: &gtk::Box,
+    data: &Rc<RefCell<List>>,
+    status: &gtk::Label,
+    run: &gtk::Button,
+) {
+    let b = gtk::Button::with_label("Подобрать треки в Spotify");
+    b.set_tooltip_text(Some("Передать Spotify названия и исполнителей для поиска. Создание плейлиста потребует подтверждения."));
     bar.append(&b);
+    let cancel = gtk::Button::with_label("Отменить перенос");
+    cancel.set_visible(false);
+    header.append(&cancel);
     b.connect_clicked(glib::clone!(
-        #[strong]
-        data,
-        #[weak]
-        status,
+        #[strong] data, #[weak] status, #[weak] popup, #[weak] run, #[weak] cancel,
         move |b| {
+            popup.popdown();
+            if run.label().as_deref() == Some("Остановить") {
+                status.set_label("Дождись завершения подбора SoundCloud.");
+                return;
+            }
+            let Some(win) = status.root().and_downcast::<gtk::Window>() else {return};
             let login = match begin(true) {
                 Ok(l) => l,
-                Err(e) => {
-                    status.set_label(&e);
-                    return;
-                }
+                Err(e) => { status.set_label(&e); return; }
             };
+            let stop = login.0.cancel.clone();
+            let clicked = cancel.connect_clicked({
+                let stop = stop.clone();
+                move |b| { stop.store(true,Ordering::Release); b.set_sensitive(false); }
+            });
+            let hidden = status.connect_unmap({
+                let stop = stop.clone();
+                move |_| stop.store(true,Ordering::Release)
+            });
             let list = data.borrow().clone();
-            b.set_sensitive(false);
-            b.set_label("Перенос в Spotify…");
-            let b = b.clone();
-            glib::spawn_future_local(async move {
-                let result = gio::spawn_blocking(move || Api::connect(login)?.export(list)).await;
-                b.set_sensitive(true);
-                b.set_label("Создать приватный плейлист Spotify");
-                match result {
-                    Ok(Ok(msg) | Err(msg)) => status.set_label(&msg),
-                    _ => status.set_label("Ошибка экспорта Spotify"),
+            let total = list.items.len();
+            let title = list.name.clone();
+            let checked = Arc::new(AtomicUsize::new(0));
+            let tick = glib::timeout_add_local(std::time::Duration::from_millis(300),{
+                let status=status.clone();
+                let checked=checked.clone();
+                move || {
+                    let n=checked.load(Ordering::Relaxed);
+                    if n>0 { status.set_label(&format!("Spotify · проверено {n} из {total}")); }
+                    glib::ControlFlow::Continue
                 }
+            });
+            b.set_sensitive(false);
+            run.set_visible(false);
+            cancel.set_sensitive(true);
+            cancel.set_visible(true);
+            status.set_label("Разреши доступ в браузере для поиска в Spotify");
+            let b=b.clone();
+            glib::spawn_future_local(async move {
+                let flag=stop.clone();
+                let result = gio::spawn_blocking(move || {
+                    let api=Api::connect(login)?;
+                    let uris=api.search(&list,&flag,&checked)?;
+                    Ok::<_,String>((api,uris))
+                }).await;
+                tick.remove();
+                cancel.disconnect(clicked);
+                cancel.set_visible(false);
+                run.set_visible(true);
+                let message = async {
+                    if stop.load(Ordering::Acquire) {return "Перенос отменён".to_owned()}
+                    let (api,uris)=match result {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(e)) => return e,
+                        Err(_) => return "Ошибка поиска Spotify".into(),
+                    };
+                    let dialog=gtk::AlertDialog::builder()
+                        .message("Создать приватный плейлист в Spotify?")
+                        .detail(format!("«{title}» · найдено {} из {total}. Остальные записи останутся на устройстве.",uris.len()))
+                        .buttons(["Отмена","Создать"]).cancel_button(0).default_button(0).build();
+                    if dialog.choose_future(Some(&win)).await != Ok(1) || stop.load(Ordering::Acquire) {
+                        return "Плейлист не создан".into()
+                    }
+                    status.set_label("Создаём плейлист Spotify…");
+                    match gio::spawn_blocking(move ||api.export(title,total,uris)).await {
+                        Ok(Ok(msg)|Err(msg))=>msg,
+                        Err(_)=>"Проверь плейлисты Spotify перед повтором".into(),
+                    }
+                }.await;
+                status.disconnect(hidden);
+                status.set_label(&message);
+                b.set_sensitive(true);
             });
         }
     ));
+}
+
+#[test]
+fn cancel_prevents_search_requests() {
+    let api = Api(Client::new(), String::new());
+    let list = List {
+        name: "Demo".into(),
+        items: vec![Entry::from_parts("Artist", "Track")],
+    };
+    let checked = AtomicUsize::new(0);
+    assert_eq!(
+        api.search(&list, &AtomicBool::new(true), &checked)
+            .unwrap_err(),
+        "Перенос отменён"
+    );
+    assert_eq!(checked.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -283,4 +420,20 @@ fn exact_versions_only() {
     assert!(!valid_id("../me"));
     let page = json!({"items":[{"item":v["tracks"]["items"][0]}]});
     assert_eq!(files::parse_json(&page)[0].seconds, Some(90));
+}
+
+#[test]
+fn pagination_rejects_missing_or_changed_pages() {
+    let mut total = None;
+    let first = json!({"offset":0,"total":2,"items":[{}],"next":"unused"});
+    assert_eq!(next_offset(&first, 0, &mut total).unwrap(), Some(1));
+    assert!(next_offset(&first, 1, &mut total).is_err());
+    let mut last = json!({"offset":1,"total":2,"items":[{}],"next":null});
+    assert_eq!(next_offset(&last, 1, &mut total).unwrap(), None);
+    last["total"] = json!(3);
+    assert!(next_offset(&last, 1, &mut total).is_err());
+    assert!(next_offset(&last, 1, &mut None).is_err());
+    last["items"] = json!([]);
+    last["next"] = json!("unused");
+    assert!(next_offset(&last, 1, &mut None).is_err());
 }

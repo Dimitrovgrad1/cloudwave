@@ -89,7 +89,7 @@ impl App {
         hint.set_wrap(true);
         hint.set_max_width_chars(36);
         formats.append(&hint);
-        spotify::export_button(&formats, data, status);
+        spotify::export_button(&formats, &popup, header, data, status, run);
         let upload = glyph_button(
             "folder-upload-symbolic",
             "Создать приватный плейлист SoundCloud из найденных треков",
