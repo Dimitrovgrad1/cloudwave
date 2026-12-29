@@ -365,7 +365,7 @@ fn build_window(application: &gtk::Application, connect: bool) -> Rc<App> {
     window.add_css_class("cloudwave");
     window.set_icon_name(Some(APP_ID));
     window.set_overflow(gtk::Overflow::Hidden);
-    window.set_size_request(850, 560);
+    window.set_size_request(850, 460);
     let hidden = column(0);
     hidden.set_visible(false);
     window.set_titlebar(Some(&hidden));
@@ -1394,6 +1394,7 @@ mod tests {
                 .ok()
                 .and_then(|s| s.parse::<i32>().ok())
             {
+                window.set_visible(false);
                 window.set_default_size(
                     width,
                     std::env::var("VOLNA_TEST_HEIGHT")
@@ -1401,6 +1402,7 @@ mod tests {
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(width * 940 / 1440),
                 );
+                window.present();
             }
             if let Some(z) = std::env::var("VOLNA_TEST_ZOOM")
                 .ok()

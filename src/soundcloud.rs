@@ -304,6 +304,7 @@ pub struct Session {
     http: Client,
     entry: KeyringEntry,
     remember: bool,
+    profile_retry: Option<Instant>,
     last_search: Option<(String, Instant, Vec<Track>)>,
 }
 
@@ -327,6 +328,7 @@ impl Session {
                 token: None,
             },
             remember: false,
+            profile_retry: None,
             last_search: None,
         })
     }
@@ -489,9 +491,17 @@ impl Session {
         }
         // A failed /me is not an invalid grant. Keep the token, but do not expose any
         // account data until its stable user ID has been verified.
+        if let Some(wait) = self.retry_message() {
+            return Err(wait);
+        }
         authlog::mark("Загрузка профиля /me");
         let response = self.get(&Url::parse("https://api.soundcloud.com/me").unwrap());
         self.finish_profile(response)
+    }
+
+    fn retry_message(&self) -> Option<String> {
+        let delay = self.profile_retry?.checked_duration_since(Instant::now())?;
+        Some(format!("Профиль /me · HTTP 429. Повтори загрузку через {} с. Вход сохранён в текущем сеансе.", delay.as_secs() + 1))
     }
 
     fn finish_profile(
@@ -499,6 +509,14 @@ impl Session {
         response: Result<Response, String>,
     ) -> Result<(User, bool), String> {
         let status = response.as_ref().ok().map(|r| r.status().as_u16());
+        self.profile_retry = response.as_ref().ok()
+            .filter(|r| r.status() == StatusCode::TOO_MANY_REQUESTS)
+            .map(|r| {
+                let seconds = r.headers().get(reqwest::header::RETRY_AFTER)
+                    .and_then(|h| h.to_str().ok()?.parse::<u64>().ok())
+                    .unwrap_or(60).clamp(1, 86400);
+                Instant::now() + Duration::from_secs(seconds)
+            });
         let result = response
             .map_err(|e| format!("Ошибка загрузки профиля /me · {e}"))
             .and_then(decode_profile);
@@ -536,7 +554,7 @@ impl Session {
                 "Сеанс только в памяти"
             });
         }
-        result.map(|u| (u, persisted))
+        result.map(|u| (u, persisted)).map_err(|e| self.retry_message().unwrap_or(e))
     }
 
     pub fn sign_out(&mut self) -> Result<(), String> {
@@ -1250,6 +1268,29 @@ mod tests {
         response
     }
     #[test]
+    #[ignore = "Explicit user consent required. Interactive official browser, /me only, no storage"]
+    fn interactive_profile_probe() -> Result<(), String> {
+        let config = bundled()?;
+        let mut session = Session::new(Credentials {
+            id: config.client_id,
+            secret: String::new(),
+        })?;
+        session.entry.relay = Some(config.token_url);
+        session.token_url()?;
+        let login = crate::oauth::Login::start(&session.client_id())?;
+        if !crate::browser::open(&login.url) {
+            return Err("Не удалось открыть браузер".into());
+        }
+        eprintln!("Ожидание подтверждения в браузере");
+        let (code, verifier, reply) = login.wait()?;
+        let (profile, _) = session.sign_in(&code, &verifier, false)?;
+        assert!(profile.id().is_some() && !session.remember && !session.pending_profile());
+        reply.success();
+        eprintln!("Профиль подтверждён, сеанс в памяти закрыт");
+        Ok(())
+    }
+
+    #[test]
     fn profile_retry_preserves_grant_and_denied_page_preserves_profile() {
         let mut s = Session::new(Credentials {
             id: "demo".into(),
@@ -1275,6 +1316,12 @@ mod tests {
             s.get(&Url::parse("https://api.soundcloud.com/me/feed").unwrap())
                 .is_err()
         );
+        let mut limited = mock_response(429, "hidden body");
+        limited.headers_mut().insert("retry-after", HeaderValue::from_static("120"));
+        let error = s.finish_profile(Ok(limited)).err().unwrap();
+        assert!(error.contains("429") && error.contains("120 с") && !error.contains("hidden"));
+        assert!(s.complete_sign_in().err().unwrap().contains("429"));
+        assert!(s.pending_profile() && s.entry.token.is_some());
         let (user, _) = s
             .finish_profile(Ok(mock_response(200, r#"{"id":42,"username":"Test"}"#)))
             .unwrap();

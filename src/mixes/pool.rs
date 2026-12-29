@@ -395,7 +395,15 @@ fn select(
         .chain(pool.played_ids.iter().cloned())
         .collect();
     let mut urls: HashSet<_> = queue.iter().map(|s| s.url.clone()).collect();
-    let mut recent: VecDeque<_> = queue.iter().rev().take(3).map(artist).collect();
+    let recording = |s: &Song| (artist(s), s.title.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase());
+    let mut recordings: HashSet<_> = queue.iter().map(recording).collect();
+    let mut recent = VecDeque::new();
+    for name in queue.iter().rev().map(artist) {
+        if !name.is_empty() && !recent.contains(&name) {
+            recent.push_back(name);
+            if recent.len() == 3 { break; }
+        }
+    }
     let has = |k: &str| wave && db.preferences.iter().any(|s| s == k);
     let preferred_genre = pool.genre.as_deref().map(normalize_genre);
     // Resolve metadata once per candidate. Repeated URL parsing in the
@@ -417,6 +425,7 @@ fn select(
                 || has("Новое") && familiar
                 || urls.contains(&s.url)
                 || !seen.insert(id(&s))
+                || (!s.author.trim().is_empty() && !recordings.insert(recording(&s)))
             {
                 return None;
             }
@@ -1478,6 +1487,18 @@ mod tests {
     use super::*;
     fn track(i: usize) -> Track {
         serde_json::from_value(serde_json::json!({"title":format!("Song {i}"),"urn":format!("soundcloud:tracks:{i}"),"permalink_url":format!("https://soundcloud.com/a/{i}?x=1"),"user":{"username":format!("Artist {}",i%7)},"duration":180000})).unwrap()
+    }
+    #[test]
+    fn reuploads_do_not_repeat_but_remixes_remain() {
+        let mut duplicate = track(8);
+        duplicate.title = "  SONG   1 ".into();
+        let mut remix = track(15);
+        remix.title = "Song 1 (Remix)".into();
+        let list = select(vec![duplicate, remix, track(2)], &[track(1).song().unwrap()],
+            &Pool::default(), &Database::default(), &HashSet::new(), false, 10);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].title, "Song 2");
+        assert_eq!(list[1].title, "Song 1 (Remix)");
     }
     #[test]
     fn blend_limits_pages_and_keeps_partial_results() {

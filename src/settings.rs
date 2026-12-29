@@ -810,6 +810,7 @@ pub fn build(app: &Rc<App>, dialog: &gtk::Window, appearance: gtk::Box, category
     let lastfm = label(&stats::lastfm_status(&s), "subtitle");
     lastfm.set_wrap(true);
     pages[5].append(&lastfm);
+    stats::lastfm_controls(&pages[5]);
     let status = lastfm.downgrade();
     let lastfm_player = p.clone();
     glib::timeout_add_seconds_local(2, move || {

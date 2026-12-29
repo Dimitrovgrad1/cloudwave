@@ -1282,6 +1282,33 @@ fn stage3_queue() {
             assert!(p.is_playing());
             assert!(Rc::ptr_eq(&m, &p.audio().unwrap()));
             assert_eq!(p.queue().unwrap().0.len(), 4);
+            // Optional soak run using only the generated local fixtures.
+            if let Some(count) = std::env::var("CW_SOAK_TRACKS").ok()
+                .and_then(|v| v.parse::<usize>().ok()).filter(|n| (4..=10000).contains(n))
+            {
+                let songs = (0..count).map(|i| v[i % v.len()].clone()).collect();
+                p.start_queue((Rc::new(songs), 0));
+                let mut last = 0;
+                let mut stall = 0;
+                while last < count - 1 {
+                    glib::timeout_future(Duration::from_millis(250)).await;
+                    let (queue, index) = p.queue().unwrap();
+                    assert_eq!(queue.len(), count);
+                    assert!(index >= last);
+                    if index == last {
+                        stall += 1;
+                        assert!(stall < 40, "playback stalled at {index}");
+                    } else {
+                        stall = 0;
+                        last = index;
+                        if index % 10 == 0 || index == count - 1 {
+                            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+                            let rss = status.lines().find(|line| line.starts_with("VmRSS:")).unwrap_or("");
+                            eprintln!("queue {}/{count} {rss}", index + 1);
+                        }
+                    }
+                }
+            }
             p.stop();
         });
         std::fs::remove_dir_all(dir).unwrap();

@@ -356,8 +356,11 @@ impl App {
         let change = gtk::Button::with_label("Сменить баннер на устройстве");
         actions.append(&change);
         if let Some(url) = user.permalink_url.as_deref().and_then(browse::artist_url) {
-            let edit = self.external(&url);
-            edit.set_label("Редактировать на SoundCloud ↗");
+            let edit = original::web_button(self, "Профиль на SoundCloud", url.clone());
+            edit.set_tooltip_text(Some("Открыть профиль в CloudWave и выбрать Edit. У сайта отдельный вход."));
+            let external = self.external(&url);
+            external.set_label("Открыть в браузере ↗");
+            actions.append(&external);
             actions.append(&edit)
         }
         top.append(&actions);

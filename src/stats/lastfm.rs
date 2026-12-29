@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) mod login;
 use std::collections::VecDeque;
 
 const LIMIT: usize = 50;
@@ -137,7 +138,7 @@ pub fn status(prefs: &settings::Settings) -> String {
         return "Last.fm · остановлено в режиме стримера".into();
     }
     if credentials().is_none() {
-        return "Last.fm · нужны LASTFM_API_KEY, LASTFM_SECRET и LASTFM_SESSION".into();
+        return "Last.fm · подключи аккаунт через браузер".into();
     }
     QUEUE.with_borrow(|q| {
         let mut text = if q.message.is_empty() {
@@ -155,6 +156,9 @@ pub fn status(prefs: &settings::Settings) -> String {
     })
 }
 fn credentials() -> Option<[String; 3]> {
+    if let Some(session) = login::SESSION.with_borrow(Clone::clone) {
+        return Some(session);
+    }
     let get = |key| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
     Some([
         get("LASTFM_API_KEY")?,
@@ -180,27 +184,24 @@ fn scrobble_needs_confirmation() {
     assert!(!accepted(br#"{"error":9}"#.as_slice()));
     assert!(!accepted(b"invalid".as_slice()));
 }
-fn send_scrobble(item: Play, api: String, secret: String, sk: String) -> Outcome {
-    let mut params = BTreeMap::from([
-        ("api_key", api),
-        ("artist", item.artist),
-        ("method", "track.scrobble".into()),
-        ("sk", sk),
-        ("timestamp", item.at.to_string()),
-        ("track", item.title),
-    ]);
+fn post(
+    mut params: BTreeMap<&str, String>,
+    secret: &str,
+) -> Result<reqwest::blocking::Response, reqwest::Error> {
     let mut sig = String::new();
     for (k, v) in &params {
         sig.push_str(k);
         sig.push_str(v)
     }
-    sig.push_str(&secret);
-    let Some(hash) = glib::compute_checksum_for_string(glib::ChecksumType::Md5, &sig) else {
-        return Outcome::Failed("Last.fm · не удалось подписать запрос");
-    };
+    sig.push_str(secret);
+    let hash = glib::compute_checksum_for_bytes(
+        glib::ChecksumType::Md5,
+        &glib::Bytes::from_owned(sig.into_bytes()),
+    )
+    .expect("GLib MD5");
     params.insert("api_sig", hash.into());
     params.insert("format", "json".into());
-    let response = reqwest::blocking::Client::builder()
+    reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -208,8 +209,19 @@ fn send_scrobble(item: Play, api: String, secret: String, sk: String) -> Outcome
             c.post("https://ws.audioscrobbler.com/2.0/")
                 .form(&params)
                 .send()
-        });
+        })
+}
 
+fn send_scrobble(item: Play, api: String, secret: String, sk: String) -> Outcome {
+    let params = BTreeMap::from([
+        ("api_key", api),
+        ("artist", item.artist),
+        ("method", "track.scrobble".into()),
+        ("sk", sk),
+        ("timestamp", item.at.to_string()),
+        ("track", item.title),
+    ]);
+    let response = post(params, &secret);
     match response {
         Err(e) if e.is_connect() => Outcome::Retry("Last.fm · нет подключения, повторим позже"),
         Err(_) => Outcome::Failed("Last.fm · нет подтверждения отправки"),

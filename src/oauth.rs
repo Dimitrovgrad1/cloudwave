@@ -97,6 +97,13 @@ impl Reply {
     pub fn success(mut self) {
         self.end("Вход в CloudWave выполнен. Закрой эту вкладку и вернись в приложение.");
     }
+    pub fn spotify(mut self, ok: bool) {
+        self.end(if ok {
+            "Spotify подключён. Вернись в CloudWave."
+        } else {
+            "Не удалось подключить Spotify. Вернись в CloudWave."
+        });
+    }
     fn end(&mut self, message: &'static str) {
         if let Some(mut stream) = self.0.take() {
             let _ = write!(
@@ -119,6 +126,27 @@ impl Login {
         Self::listen(id, "127.0.0.1:43821")
     }
     fn listen(id: &str, endpoint: &str) -> Result<Self, String> {
+        Self::authorize(id, endpoint, "https://secure.soundcloud.com/authorize")
+    }
+
+    pub fn spotify(id: &str, upload: bool) -> Result<Self, String> {
+        let mut login = Self::authorize(
+            id,
+            "127.0.0.1:43821",
+            "https://accounts.spotify.com/authorize",
+        )?;
+        login.url.query_pairs_mut().append_pair(
+            "scope",
+            if upload {
+                "playlist-modify-private"
+            } else {
+                "playlist-read-private playlist-read-collaborative"
+            },
+        );
+        Ok(login)
+    }
+
+    fn authorize(id: &str, endpoint: &str, provider: &str) -> Result<Self, String> {
         authlog::begin();
         let listener = TcpListener::bind(endpoint).map_err(|e| {
             let reason = if e.kind() == std::io::ErrorKind::AddrInUse {
@@ -135,7 +163,7 @@ impl Login {
         let state = random()?;
         let verifier = random()?;
         let url = Url::parse_with_params(
-            "https://secure.soundcloud.com/authorize",
+            provider,
             [
                 ("client_id", id),
                 ("redirect_uri", CALLBACK),
@@ -243,6 +271,11 @@ impl Login {
                     return Ok((code, self.verifier, Reply(Some(stream))));
                 }
                 Err(reason) => {
+                    let reason = if self.url.host_str() == Some("accounts.spotify.com") {
+                        "Вход в Spotify отменён или отклонён.".to_string()
+                    } else {
+                        reason
+                    };
                     authlog::failure(
                         "Ответ провайдера",
                         if reason.contains("отменён") {

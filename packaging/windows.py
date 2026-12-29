@@ -123,6 +123,23 @@ def gtk_runtime(stage, prefix):
     (stage / "lib/gdk-pixbuf-2.0/2.10.0/loaders.cache").write_bytes(b"\n".join(lines) + b"\n")
 
 
+def sign(path):
+    thumbprint = os.environ.get("CLOUDWAVE_SIGN_THUMBPRINT", "").strip()
+    if not thumbprint:
+        return
+    if not NATIVE or not re.fullmatch(r"[a-fA-F0-9]{40}", thumbprint):
+        raise RuntimeError("Signing requires native Windows and a valid certificate thumbprint")
+    tool = shutil.which("signtool.exe")
+    if not tool:
+        sdk = Path(os.environ["ProgramFiles(x86)"]) / "Windows Kits/10/bin"
+        tool = max(sdk.glob("10.*/x64/signtool.exe"), default=None)
+    if not tool:
+        raise RuntimeError("Windows SDK SignTool not found")
+    subprocess.run([tool, "sign", "/sha1", thumbprint, "/fd", "SHA256",
+                    "/tr", "http://timestamp.digicert.com", "/td", "SHA256", path], check=True)
+    subprocess.run([tool, "verify", "/pa", "/tw", path], check=True)
+
+
 def package(binary, prefix):
     version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
     compiler = iscc()
@@ -143,6 +160,7 @@ def package(binary, prefix):
         (stage / "ca-bundle.crt").write_bytes(bundle)
         gtk_runtime(stage, prefix)
         bundle_dlls(stage, prefix)
+        sign(stage / "CloudWave.exe")
         with zipfile.ZipFile(DIST / f"CloudWave_{version}_x64-portable.zip", "w",
                              zipfile.ZIP_DEFLATED, compresslevel=5) as archive:
             for path in sorted(stage.rglob("*")):
@@ -154,6 +172,7 @@ def package(binary, prefix):
         ], check=True)
         if not (DIST / f"CloudWave_{version}_x64-setup.exe").is_file():
             raise RuntimeError("Installer not produced")
+        sign(DIST / f"CloudWave_{version}_x64-setup.exe")
 
 
 if __name__ == "__main__":

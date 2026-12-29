@@ -1,5 +1,6 @@
 use super::*;
 mod transfer;
+pub(super) mod spotify;
 
 pub(super) mod matching;
 

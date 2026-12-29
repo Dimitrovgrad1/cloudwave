@@ -29,6 +29,7 @@ pub fn position(p: &Player, s: &Song) -> f64 {
         .unwrap_or(0.)
 }
 mod lastfm;
+pub(crate) use lastfm::login::controls as lastfm_controls;
 pub use lastfm::status as lastfm_status;
 pub(crate) use lastfm::reset as reset_lastfm;
 pub fn watch(app: &Rc<App>) {

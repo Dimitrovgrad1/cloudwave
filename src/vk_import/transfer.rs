@@ -1,6 +1,6 @@
 use super::*;
 
-fn parts(e: &Entry) -> (&str, &str) {
+pub(super) fn parts(e: &Entry) -> (&str, &str) {
     if !e.title.is_empty() {
         (e.artist.as_str(), e.title.as_str())
     } else {
@@ -83,12 +83,13 @@ impl App {
         export.set_popover(Some(&popup));
         formats.append(&label("Перенос плейлиста", "section-title"));
         let hint = label(
-            "ВК, Spotify, Яндекс Музыка · Только метаданные. Импортируй список через доступный в сервисе инструмент переноса.",
+            "Spotify · прямой перенос. Для ВК и Яндекс Музыки сохрани список названий в файл.",
             "subtitle",
         );
         hint.set_wrap(true);
         hint.set_max_width_chars(36);
         formats.append(&hint);
+        spotify::export_button(&formats, data, status);
         let upload = glyph_button(
             "folder-upload-symbolic",
             "Создать приватный плейлист SoundCloud из найденных треков",

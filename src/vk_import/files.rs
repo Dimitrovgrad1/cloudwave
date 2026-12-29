@@ -53,7 +53,7 @@ fn number(v: &Value) -> Option<u64> {
 }
 
 fn entry(v: &Value) -> Option<Entry> {
-    let v = v.get("track").or_else(|| v.get("audio")).unwrap_or(v);
+    let v = v.get("track").or_else(|| v.get("item")).or_else(|| v.get("audio")).unwrap_or(v);
     if let Some(q) = v.as_str() {
         return (!q.contains("://")).then(|| Entry::new(q));
     }

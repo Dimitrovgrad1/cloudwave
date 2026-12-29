@@ -203,6 +203,7 @@ fn validate(
     m: Manifest,
     beta: bool,
     release: Option<&Release>,
+    installed: &str,
 ) -> Result<Option<Update>> {
     let version = Version::parse(&m.version).map_err(|_| BAD)?;
     if !version.build.is_empty()
@@ -219,7 +220,7 @@ fn validate(
         return Ok(None);
     }
     if version
-        .cmp_precedence(&Version::parse(VERSION).map_err(|_| BAD)?)
+        .cmp_precedence(&Version::parse(installed).map_err(|_| BAD)?)
         .is_le()
     {
         return Ok(None);
@@ -251,7 +252,7 @@ fn validate(
         sha256: asset.sha256.to_lowercase(),
     }))
 }
-fn latest(beta: bool) -> Result<Option<Update>> {
+fn latest(beta: bool, installed: &str) -> Result<Option<Update>> {
     let repo = repository()?;
     if !cfg!(target_arch = "x86_64") {
         return Err("Для этой архитектуры пока нет сборок.");
@@ -286,7 +287,7 @@ fn latest(beta: bool) -> Result<Option<Update>> {
     };
     let m =
         serde_json::from_reader(get(&c, repo, &uri, false)?.take(256 * 1024)).map_err(|_| BAD)?;
-    validate(repo, m, beta, release.as_ref())
+    validate(repo, m, beta, release.as_ref(), installed)
 }
 
 fn verify(
@@ -437,7 +438,7 @@ fn check(app: &Rc<App>, manual: bool) {
     let previous = state.status.replace("Проверяю GitHub Releases…".into());
     let weak = Rc::downgrade(app);
     glib::spawn_future_local(async move {
-        let found = gio::spawn_blocking(move || latest(beta))
+        let found = gio::spawn_blocking(move || latest(beta, VERSION))
             .await
             .unwrap_or(Err(NET));
         let Some(app) = weak.upgrade() else { return };
@@ -701,29 +702,75 @@ mod tests {
         }
     }
     #[test]
+    #[ignore = "GitHub Releases, download and verify only; no installation"]
+    fn github_staged_update() {
+        for beta in [false, true] {
+            let update = latest(beta, "0.0.0").unwrap().unwrap();
+            let progress = Progress::default();
+            let staged = download(&update, &progress).unwrap();
+            assert!(progress.done.load(Relaxed) > 0);
+            assert!(staged.0.metadata().unwrap().len() > 0);
+            eprintln!("Verified {} (beta={beta})", update.version);
+            let path = staged.0.clone();
+            drop(staged);
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
     fn channels_and_semver() {
         assert!(
-            validate(PROJECT, manifest("0.0.1", "stable"), false, None)
+            validate(PROJECT, manifest("0.0.1", "stable"), false, None, VERSION)
                 .unwrap()
                 .is_none()
         );
         assert!(
-            validate(PROJECT, manifest("100.0.0-beta.2", "beta"), false, None)
-                .unwrap()
-                .is_none()
+            validate(
+                PROJECT,
+                manifest("100.0.0-beta.2", "beta"),
+                false,
+                None,
+                VERSION
+            )
+            .unwrap()
+            .is_none()
         );
         assert!(
-            validate(PROJECT, manifest("100.0.0-beta.2", "beta"), true, None)
+            validate(
+                PROJECT,
+                manifest("100.0.0-beta.2", "beta"),
+                true,
+                None,
+                VERSION
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            validate(
+                PROJECT,
+                manifest("100.0.0-beta.2", "stable"),
+                true,
+                None,
+                VERSION
+            )
+            .is_err()
+        );
+        assert!(
+            validate(PROJECT, manifest("100.0.0", "stable"), false, None, VERSION)
                 .unwrap()
                 .is_some()
         );
-        assert!(validate(PROJECT, manifest("100.0.0-beta.2", "stable"), true, None).is_err());
         assert!(
-            validate(PROJECT, manifest("100.0.0", "stable"), false, None)
-                .unwrap()
-                .is_some()
+            validate(
+                "other/project",
+                manifest("100.0.0", "stable"),
+                false,
+                None,
+                VERSION
+            )
+            .is_err()
         );
-        assert!(validate("other/project", manifest("100.0.0", "stable"), false, None).is_err());
     }
     #[test]
     fn limits_and_hosts() {

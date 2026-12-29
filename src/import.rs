@@ -387,6 +387,17 @@ fn read_text(path: PathBuf) -> Result<String, String> {
     if text.len() > 2_000_000 {
         return Err("Файл больше 2 МБ.".into());
     }
+    // Never pass a private page or its cookies to the editor or network.
+    if text.trim_start_matches('\u{feff}').trim_start().starts_with('<') || text.contains("data-audio=") {
+        let entries = vk_import::metadata(&text);
+        if entries.is_empty() {
+            return Err("В сохранённой странице нет доступных названий. Попробуй файл экспорта.".into());
+        }
+        let rows: Vec<_> = entries.into_iter().map(|e| serde_json::json!({
+            "artist": e.artist, "title": e.title, "duration": e.seconds, "genre": e.genre
+        })).collect();
+        return serde_json::to_string(&rows).map_err(|_| "Ошибка чтения списка.".into());
+    }
     Ok(text)
 }
 impl App {
@@ -550,6 +561,7 @@ impl App {
             sources.append(&button);
         }
         self.details.insert_child_after(&sources, Some(&picker));
+        vk_import::spotify::import_button(self, &actions, &input, &name, &status);
         actions.append(&file);
         actions.append(&add);
         self.details.append(&actions);
@@ -619,7 +631,8 @@ impl App {
                             archive.replace(lists);
                             picker.set_model(Some(&model));
                         }
-                        _ => status.set_label("Открой текстовый файл UTF-8 до 2 МБ."),
+                        Ok(Err(message)) => status.set_label(&message),
+                        Err(_) => status.set_label("Открой текстовый файл UTF-8 до 2 МБ."),
                     }
                 });
             }
@@ -1239,6 +1252,18 @@ mod tests {
         assert!(!e.missed && !e.needs_match());
         assert_eq!(e.song().unwrap().url.scheme(), "file");
         assert!(e.song().unwrap().urn.is_none());
+    }
+
+    #[test]
+    fn private_html_import_keeps_metadata_only() {
+        let path = std::env::temp_dir().join(glib::uuid_string_random().as_str());
+        std::fs::write(&path, r#"<div data-audio='[1,2,"sensitive","Track","Artist",185]'>remixsid=hidden</div>"#).unwrap();
+        let data = read_text(path.clone()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(!data.contains("sensitive") && !data.contains("hidden"));
+        let list = parse(&data);
+        assert_eq!(list[0].query, "Artist Track");
+        assert_eq!(list[0].seconds, Some(185));
     }
 
     #[test]

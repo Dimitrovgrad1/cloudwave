@@ -82,13 +82,25 @@ pub fn initial_size() -> (i32, i32) {
     geometry.map_or((1180, 780), |g| {
         (
             (g.width() * 3 / 4).clamp(850, 1500),
-            (g.height() * 84 / 100).clamp(560, 960),
+            initial_height(g.height()),
         )
     })
 }
 
+// Full HD at 200% leaves 540 logical pixels including the taskbar.
+fn initial_height(height: i32) -> i32 {
+    (height * 84 / 100).clamp(460, 960)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn small_desktops_leave_room_for_the_taskbar() {
+        for height in [864, 720, 617, 540] {
+            assert!(super::initial_height(height) <= height - 48);
+        }
+    }
+
     #[test]
     fn scales_without_rounding_drift_or_changing_colors() {
         assert_eq!(

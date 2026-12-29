@@ -91,10 +91,30 @@ fn open_page(app: &Rc<App>, url: &str) {
     reload.set_tooltip_text(Some("Обновить"));
     reload.add_css_class("flat");
     bar.append(&reload);
+    let play = gtk::Button::from_icon_name("edit-paste-symbolic");
+    play.set_tooltip_text(Some("Скопируй ссылку трека или плейлиста на сайте, затем нажми, чтобы слушать в CloudWave"));
+    play.add_css_class("flat");
+    bar.append(&play);
     let name = gtk::Label::new(Some("soundcloud.com"));
     name.set_hexpand(true);
     name.set_ellipsize(pango::EllipsizeMode::Middle);
     bar.append(&name);
+    play.connect_clicked(glib::clone!(
+        #[weak] app, #[weak] back, #[weak] name,
+        move |button| {
+            button.clipboard().read_text_async(gio::Cancellable::NONE, glib::clone!(
+                #[weak] app, #[weak] back, #[weak] name,
+                move |result| {
+                    let text = result.ok().flatten().unwrap_or_default();
+                    if back.is_mapped() && public_link(text.trim()).is_some() && app.link(text.trim()) {
+                        back.emit_clicked();
+                    } else {
+                        name.set_label("Скопируй публичную ссылку SoundCloud");
+                    }
+                }
+            ));
+        }
+    ));
     let sender = navigation::controls(&bar, &name);
     let login = gtk::Button::with_label(if app.signed_in() {
         "Профиль CloudWave"
