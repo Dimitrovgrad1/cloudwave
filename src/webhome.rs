@@ -597,28 +597,35 @@ fn discover_window() {
                 "sc-dark-narrow",
             ] {
                 let name = style;
-                let style = if let Some(base) = name.strip_suffix("-narrow") {
-                    win.set_visible(false);
-                    win.set_default_size(900, 600);
-                    win.present();
-                    base
-                } else {
-                    name
-                };
+                let style = name.strip_suffix("-narrow").unwrap_or(name);
                 design::apply(&win, style);
                 pause().await;
                 if name.ends_with("-narrow") {
-                    // Win32 can report zero allocation until the first frame after present().
-                    for _ in 0..100 {
-                        if win.width() > 0 && win.height() > 0 {
-                            break;
+                    // GTK can clamp the first request to the previous toolbar's minimum.
+                    // Let the shorter height trigger the compact toolbar before resizing.
+                    if !win.has_css_class("small-window") {
+                        win.set_visible(false);
+                        win.set_default_size(1180, 600);
+                        win.present();
+                        for _ in 0..100 {
+                            if win.has_css_class("small-window") { break; }
+                            glib::timeout_future(std::time::Duration::from_millis(50)).await;
                         }
+                        assert!(win.has_css_class("small-window"));
+                    }
+                    win.set_visible(false);
+                    win.set_default_size(900, 600);
+                    win.present();
+                    // X11 may subtract client-side decorations; Win32 initially reports zero.
+                    let fits = || (880..=900).contains(&win.width())
+                        && (580..=600).contains(&win.height());
+                    for _ in 0..100 {
+                        if fits() { break; }
                         glib::timeout_future(std::time::Duration::from_millis(50)).await;
                     }
-                    // GTK may subtract client-side decorations under X11/Xvfb.
-                    let (w, h) = (win.width(), win.height());
-                    assert!((880..=900).contains(&w) && (580..=600).contains(&h),
-                        "unexpected narrow window content size: {w}x{h}");
+                    assert!(fits(), "unexpected narrow window content size: {}x{}",
+                        win.width(), win.height());
+                    pause().await;
                 }
                 let is_web = matches!(style, "classic" | "sc-dark");
                 assert_eq!(web.is_mapped(), is_web);
