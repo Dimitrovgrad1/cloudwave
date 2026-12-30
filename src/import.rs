@@ -47,6 +47,8 @@ use std::path::Path;
 #[derive(Clone, Serialize, Deserialize)]
 struct Entry {
     query: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    transferred: Vec<vk_import::Destination>,
     #[serde(default)]
     seconds: Option<u64>,
     #[serde(default)]
@@ -73,6 +75,7 @@ struct List {
     items: Vec<Entry>,
 }
 struct Editor {
+    remaining_only: Cell<bool>,
     filter: Cell<u32>,
     path: PathBuf,
     data: Rc<RefCell<List>>,
@@ -85,6 +88,7 @@ impl Entry {
     fn new(q: &str) -> Self {
         Self {
             query: q.trim().into(),
+            transferred: Vec::new(),
             seconds: None,
             genre: None,
             urn: None,
@@ -455,7 +459,14 @@ impl App {
             b.connect_clicked(glib::clone!(
                 #[weak(rename_to=app)]
                 self,
-                move |_| app.open_list(path.clone(), list.clone())
+                move |_| {
+                    let current = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+                    if let Some(list) = current {
+                        app.open_list(path.clone(), list);
+                    } else {
+                        app.bookmark_status.set_label("Не удалось открыть сохранённый плейлист.");
+                    }
+                }
             ));
             self.imports.append(&b);
         }
@@ -684,12 +695,13 @@ impl App {
                                         Some(e)
                                     })
                                     .collect();
-                                Ok(List {
+                                let total = p.track_count.unwrap_or_default().max(p.tracks.len());
+                                Ok((List {
                                     name: if title.is_empty() { p.title } else { title },
                                     items,
-                                })
+                                }, total))
                             } else {
-                                vk_import::load(&source, title)
+                                vk_import::load(&source, title).map(|list| (list, 0))
                             }
                         })
                         .await;
@@ -698,7 +710,22 @@ impl App {
                             return;
                         }
                         match result {
-                            Ok(Ok(list)) if !list.items.is_empty() => {
+                            Ok(Ok((list, total))) if !list.items.is_empty() => {
+                                if list.items.len() < total {
+                                    let Some(window) = app.window.upgrade() else { return };
+                                    let confirm = gtk::AlertDialog::builder()
+                                        .message("Сохранить неполный плейлист?")
+                                        .detail(format!("SoundCloud вернул {} доступных треков из {total}. Остальные записи будут пропущены.", list.items.len()))
+                                        .buttons(["Отмена", "Сохранить"])
+                                        .cancel_button(0).default_button(0).build();
+                                    add.set_sensitive(false);
+                                    let choice = confirm.choose_future(Some(&window)).await;
+                                    add.set_sensitive(true);
+                                    if choice != Ok(1) || app.list_dir() != dir || status.root().is_none() {
+                                        status.set_label("Плейлист не сохранён.");
+                                        return;
+                                    }
+                                }
                                 status.set_label("");
                                 app.save_list(list);
                             }
@@ -751,13 +778,13 @@ impl App {
         let progress = gtk::ProgressBar::new();
         progress.set_show_text(true);
         progress.set_visible(false);
-        self.transfer_buttons(&header, &data, &status, &run);
         self.details.append(&header);
         self.details.append(&progress);
         let filter = gtk::DropDown::from_strings(&[
-            "Все записи", "Подобрано", "Проверить версию", "Не найдено", "Ждут поиска"
+            "Все записи", "Подобрано", "Проверить версию", "Не найдено", "Ждут поиска",
+            "Перенос в ВК", "Перенос в Яндекс Музыку", "Перенос в Spotify"
         ]);
-        filter.set_tooltip_text(Some("Фильтр по результатам подбора"));
+        filter.set_tooltip_text(Some("Результаты подбора и перенос по трекам"));
         let summary = row(10);
         status.set_hexpand(true);
         summary.append(&status);
@@ -765,6 +792,7 @@ impl App {
         self.details.append(&summary);
         self.details.append(&body);
         let editor = Rc::new(Editor {
+            remaining_only: Cell::new(false),
             filter: Cell::new(0),
             path: path.clone(),
             data: data.clone(),
@@ -772,6 +800,7 @@ impl App {
             run: run.downgrade(),
             status: status.downgrade(),
         });
+        self.transfer_buttons(&header, &editor, &status, &run, &filter);
         filter.connect_selected_notify(glib::clone!(
             #[weak(rename_to=app)]
             self,
@@ -918,6 +947,11 @@ impl App {
             return;
         };
         clear(&body);
+        if let Some(target) = vk_import::Destination::from_filter(editor.filter.get()) {
+            run.set_visible(false);
+            self.transfer_rows(editor, &body, &status, target);
+            return;
+        }
         let list = editor.data.borrow();
         let mut songs = vec![];
         let positions: Vec<_> = list
@@ -1036,7 +1070,9 @@ impl App {
         }
         let seconds = e.seconds;
         let genre = e.genre.clone();
+        let transferred = std::mem::take(&mut e.transferred);
         *e = Entry::new(&e.query);
+        e.transferred = transferred;
         e.seconds = seconds;
         e.genre = genre;
         e.manual = song.is_some();
@@ -1399,6 +1435,31 @@ mod tests {
                 assert_eq!(app.local_matches("nort ai").len(), 1);
                 app.open_list(path.clone(), list);
                 wait().await;
+                let filter = || app.details.last_child().unwrap().prev_sibling().unwrap()
+                    .last_child().unwrap().downcast::<gtk::DropDown>().unwrap();
+                let mark = || app.details.last_child().unwrap().first_child().unwrap()
+                    .next_sibling().unwrap().last_child().unwrap()
+                    .downcast::<gtk::CheckButton>().unwrap();
+                filter().set_selected(5);
+                let only_remaining = || app.details.last_child().unwrap().first_child().unwrap()
+                    .last_child().unwrap().last_child().unwrap().downcast::<gtk::CheckButton>().unwrap();
+                assert!(button(app.details.upcast_ref(), "Сверить с файлом…").is_some());
+                only_remaining().set_active(true);
+                mark().set_active(true);
+                assert!(!mark().is_active());
+                assert!(only_remaining().is_active());
+                only_remaining().set_active(false);
+                assert!(mark().is_active());
+                assert!(read().items[0].transferred == [vk_import::Destination::Vk]);
+                filter().set_selected(6);
+                assert!(!mark().is_active());
+                mark().set_active(true);
+                app.open_list(path.clone(), read());
+                filter().set_selected(6);
+                assert!(mark().is_active());
+                mark().set_active(false);
+                assert!(read().items[0].transferred == [vk_import::Destination::Vk]);
+                filter().set_selected(0);
                 button(app.details.upcast_ref(), "Подобрать")
                     .unwrap()
                     .emit_clicked();
@@ -1424,6 +1485,7 @@ mod tests {
                 wait().await;
                 assert!(read().items[0].song().is_none());
                 assert_eq!(read().items[0].query, "North — Air");
+                assert!(read().items[0].transferred == [vk_import::Destination::Vk]);
                 let local = app.personal_mixes().remove(0);
                 assert!(local.is_local());
                 app.play_mix(local, false);

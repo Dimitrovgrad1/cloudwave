@@ -110,10 +110,25 @@ pub fn country_blocked(response: Response) -> bool {
             .contains("distribution is configured to block access from your country")
 }
 
+pub(crate) fn retry_seconds(response: &Response) -> u64 {
+    response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|h| h.to_str().ok()?.trim().parse::<u64>().ok())
+        .unwrap_or(60)
+        .clamp(1, 86400)
+}
+
 fn status(result: io::Result<Response>, api: bool) -> String {
     match result {
         Ok(response) => {
             let code = response.status().as_u16();
+            if code == 429 {
+                let seconds = retry_seconds(&response);
+                return format!(
+                    "HTTP 429 · слишком много запросов. Повтори проверку через {seconds} с."
+                );
+            }
             if api && code == 403 && country_blocked(response) {
                 return format!("HTTP 403 · {REGION}");
             }
@@ -301,6 +316,20 @@ fn country_error_requires_explicit_provider_message() {
             .unwrap();
         let message = status(Ok(r.into()), true);
         assert_eq!(message.contains(REGION), expected);
+        assert!(!message.contains("private"));
+    }
+}
+
+#[test]
+fn diagnostic_rate_limit_uses_only_numeric_wait_times() {
+    for (header, expected) in [("123", 123), ("0", 1), ("999999", 86400), ("private", 60)] {
+        let response = hyper::Response::builder()
+            .status(429)
+            .header("retry-after", header)
+            .body("private")
+            .unwrap();
+        let message = status(Ok(response.into()), true);
+        assert!(message.contains(&format!("через {expected} с.")));
         assert!(!message.contains("private"));
     }
 }

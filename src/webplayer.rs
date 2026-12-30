@@ -169,10 +169,22 @@ fn browser_player_switches_layout() {
                     assert_ne!(equalizer.parent(), Some(p.bar.clone().upcast()));
                     for widget in [p.duration.next_sibling(), p.list.prev_sibling()] {
                         let menu = widget.and_downcast::<gtk::MenuButton>().unwrap();
-                        menu.popup();
-                        glib::timeout_future(Duration::from_millis(130)).await;
-                        assert!(menu.popover().unwrap().is_mapped());
-                        menu.popdown();
+                        // Wait for GTK to finish closing one menu before opening the next.
+                        let popup = menu.popover().unwrap();
+                        for mapped in [true, false] {
+                            if mapped {
+                                menu.popup();
+                            } else {
+                                menu.popdown();
+                            }
+                            for _ in 0..60 {
+                                glib::timeout_future(Duration::from_millis(20)).await;
+                                if popup.is_mapped() == mapped {
+                                    break;
+                                }
+                            }
+                            assert_eq!(popup.is_mapped(), mapped, "{theme} {:?}", menu.tooltip_text());
+                        }
                     }
                 } else {
                     assert_eq!(p.expand.prev_sibling().as_ref(), Some(&equalizer));

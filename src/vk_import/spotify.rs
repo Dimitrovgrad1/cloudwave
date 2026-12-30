@@ -22,6 +22,10 @@ fn begin(upload: bool) -> Result<(oauth::Login, String), String> {
 
 fn json_request(req: RequestBuilder) -> Result<Value, String> {
     let r = req.send().map_err(|_| "Нет ответа от Spotify")?;
+    if r.status().as_u16() == 429 {
+        let delay = crate::network::retry_seconds(&r);
+        return Err(format!("Spotify · HTTP 429. Повтори попытку через {delay} с."));
+    }
     if !r.status().is_success() {
         return Err(format!(
             "Spotify · HTTP {}. Проверь доступ приложения и плейлиста.",
@@ -105,7 +109,7 @@ impl Api {
         list: &List,
         cancel: &AtomicBool,
         checked: &AtomicUsize,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<(usize, String)>, String> {
         let mut uris = Vec::new();
         for (index, entry) in list.items.iter().enumerate() {
             if cancel.load(Ordering::Acquire) {
@@ -124,7 +128,7 @@ impl Api {
                     .bearer_auth(&self.1),
             )?;
             if let Some(uri) = exact_match(&result, artist, title, entry.seconds) {
-                uris.push(uri);
+                uris.push((index, uri));
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
@@ -134,7 +138,7 @@ impl Api {
         Ok(uris)
     }
 
-    fn export(&self, title: String, total: usize, uris: Vec<String>) -> Result<String, String> {
+    fn export(&self, title: String, uris: Vec<String>) -> Result<usize, String> {
         let created = json_request(
             self.0
                 .post(format!("{ROOT}/me/playlists"))
@@ -145,25 +149,42 @@ impl Api {
             .as_str()
             .filter(|id| valid_id(id))
             .ok_or("Spotify не подтвердил создание плейлиста")?;
-        let mut sent = 0;
-        for batch in uris.chunks(100) {
-            let response = json_request(
+        Ok(confirmed_items(&uris, |batch| {
+            json_request(
                 self.0
                     .post(format!("{ROOT}/playlists/{id}/items"))
                     .bearer_auth(&self.1)
                     .json(&json!({"uris":batch})),
-            );
-            if !response.is_ok_and(|v| v["snapshot_id"].is_string()) {
-                return Err(format!(
-                    "Плейлист создан. Подтверждено {sent} записей. Проверь список в Spotify перед повтором."
-                ));
-            }
-            sent += batch.len();
-        }
-        Ok(format!(
-            "Приватный плейлист Spotify · добавлено {sent} из {total}"
-        ))
+            )
+        }))
     }
+}
+
+fn confirmed_items(uris: &[String], mut send: impl FnMut(&[String]) -> Result<Value, String>) -> usize {
+    let mut sent = 0;
+    for batch in uris.chunks(100) {
+        if !send(batch).is_ok_and(|v| v["snapshot_id"].as_str().is_some_and(|s| !s.is_empty())) {
+            // A failed POST may have reached Spotify. Never replay it.
+            break;
+        }
+        sent += batch.len();
+    }
+    sent
+}
+
+#[test]
+fn export_only_marks_confirmed_batches_and_never_replays_a_post() {
+    let uris: Vec<_> = (0..205).map(|i| i.to_string()).collect();
+    let mut calls = Vec::new();
+    let sent = confirmed_items(&uris, |batch| {
+        calls.push(batch[0].clone());
+        if calls.len() == 2 { return Err("interrupted".into()); }
+        Ok(json!({"snapshot_id":"ok"}))
+    });
+    assert_eq!(calls, ["0", "100"]);
+    assert_eq!(sent, 100);
+    assert_eq!(confirmed_items(&uris, |_| Ok(json!({"snapshot_id":""}))), 0);
+    assert_eq!(confirmed_items(&uris, |_| Ok(json!({"snapshot_id":"ok"}))), 205);
 }
 
 // Follow offsets on the fixed Spotify endpoint, never a URL from a response.
@@ -302,12 +323,12 @@ pub(in crate::import) fn import_button(
 }
 
 pub(super) fn export_button(
+    app: &Rc<App>,
     bar: &gtk::Box,
     popup: &gtk::Popover,
     header: &gtk::Box,
-    data: &Rc<RefCell<List>>,
-    status: &gtk::Label,
-    run: &gtk::Button,
+    editor: &Rc<Editor>,
+    filter: &gtk::DropDown,
 ) {
     let b = gtk::Button::with_label("Подобрать треки в Spotify");
     b.set_tooltip_text(Some("Передать Spotify названия и исполнителей для поиска. Создание плейлиста потребует подтверждения."));
@@ -316,9 +337,10 @@ pub(super) fn export_button(
     cancel.set_visible(false);
     header.append(&cancel);
     b.connect_clicked(glib::clone!(
-        #[strong] data, #[weak] status, #[weak] popup, #[weak] run, #[weak] cancel,
+        #[weak] app, #[strong] editor, #[weak] popup, #[weak] cancel, #[weak] filter,
         move |b| {
             popup.popdown();
+            let (Some(status), Some(run)) = (editor.status.upgrade(), editor.run.upgrade()) else { return };
             if run.label().as_deref() == Some("Остановить") {
                 status.set_label("Дождись завершения подбора SoundCloud.");
                 return;
@@ -337,7 +359,8 @@ pub(super) fn export_button(
                 let stop = stop.clone();
                 move |_| stop.store(true,Ordering::Release)
             });
-            let list = data.borrow().clone();
+            let editor = editor.clone();
+            let list = editor.data.borrow().clone();
             let total = list.items.len();
             let title = list.name.clone();
             let checked = Arc::new(AtomicUsize::new(0));
@@ -351,6 +374,8 @@ pub(super) fn export_button(
                 }
             });
             b.set_sensitive(false);
+            let was_visible = run.is_visible();
+            filter.set_sensitive(false);
             run.set_visible(false);
             cancel.set_sensitive(true);
             cancel.set_visible(true);
@@ -366,7 +391,6 @@ pub(super) fn export_button(
                 tick.remove();
                 cancel.disconnect(clicked);
                 cancel.set_visible(false);
-                run.set_visible(true);
                 let message = async {
                     if stop.load(Ordering::Acquire) {return "Перенос отменён".to_owned()}
                     let (api,uris)=match result {
@@ -382,11 +406,24 @@ pub(super) fn export_button(
                         return "Плейлист не создан".into()
                     }
                     status.set_label("Создаём плейлист Spotify…");
-                    match gio::spawn_blocking(move ||api.export(title,total,uris)).await {
-                        Ok(Ok(msg)|Err(msg))=>msg,
+                    let (indices, uris): (Vec<_>, Vec<_>) = uris.into_iter().unzip();
+                    match gio::spawn_blocking(move ||api.export(title,uris)).await {
+                        Ok(Ok(sent)) => {
+                            let mut message = format!("Приватный плейлист Spotify · подтверждено {sent} из {total}.");
+                            if sent < indices.len() {
+                                message.push_str(" Перенос прервался. Проверь плейлист перед повтором.");
+                            }
+                            if sent > 0 && app.record_transfer(&editor, Destination::Spotify, &indices[..sent]).is_err() {
+                                message.push_str(" Локальные отметки не сохранены.");
+                            }
+                            message
+                        }
+                        Ok(Err(msg)) => msg,
                         Err(_)=>"Проверь плейлисты Spotify перед повтором".into(),
                     }
                 }.await;
+                filter.set_sensitive(true);
+                run.set_visible(was_visible);
                 status.disconnect(hidden);
                 status.set_label(&message);
                 b.set_sensitive(true);

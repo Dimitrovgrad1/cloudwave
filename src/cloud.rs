@@ -3,6 +3,8 @@ use serde_json::Value;
 
 #[derive(Clone, Deserialize)]
 pub struct Collection {
+    pub playlist_type: Option<String>,
+    pub is_album: Option<bool>,
     pub title: String,
     pub permalink_url: Option<String>,
     pub artwork_url: Option<String>,
@@ -10,6 +12,12 @@ pub struct Collection {
     pub track_count: Option<u64>,
     #[serde(default, deserialize_with = "playlist_tracks")]
     pub tracks: Vec<Track>,
+}
+
+impl Collection {
+    pub fn album(&self) -> bool {
+        self.is_album == Some(true) || matches!(self.playlist_type.as_deref(), Some("album" | "ep" | "compilation"))
+    }
 }
 
 #[derive(Default, Clone)]
@@ -178,6 +186,15 @@ impl Session {
         )
         .unwrap();
         parse_page(decode(self.get(&url)?)?, &url)
+    }
+    pub fn artist_profile(&mut self, id: u64) -> Result<(User, String, Option<Url>), String> {
+        let url = Url::parse(&format!("https://api.soundcloud.com/users/soundcloud:users:{id}")).unwrap();
+        let data: Value = decode_at(self.get(&url)?, "Ошибка загрузки профиля исполнителя")?;
+        let description = data["description"].as_str().unwrap_or_default().trim().to_owned();
+        let banner = data.pointer("/visuals/visuals/0/visual_url").and_then(Value::as_str).and_then(cdn_url);
+        let user: User = serde_json::from_value(data).map_err(|_| "Не удалось прочитать профиль.")?;
+        if user.id() != Some(id) { return Err("Профиль изменился.".into()); }
+        Ok((user, description, banner))
     }
     pub fn user_link(&mut self, url: &Url) -> Result<User, String> {
         let request = Url::parse_with_params(
@@ -460,4 +477,24 @@ fn playlist_append_rejects_partial_or_missing_tracks() {
     );
     data["tracks"][0] = Value::Null;
     assert!(playlist_update(&data, "2").is_err())
+}
+
+#[test]
+#[ignore = "Explicit consent and an existing SoundCloud login required. Read-only."]
+fn signed_in_artist_search() -> Result<(), String> {
+    let mut api = Session::load()?.ok_or("Нет сессии")?;
+    let me = api.profile().and_then(|u| u.id()).ok_or("Нет сохранённого профиля")?;
+    let following = api.page(crate::account::FOLLOWING, None)?;
+    let artist = following.users.first().ok_or("Список подписок пуст")?;
+    let id = artist.id().ok_or("Нет ID исполнителя")?;
+    let results = api.find_people(&artist.username, false)?;
+    assert!(results.users.iter().any(|u| u.id() == Some(id)), "Нет совпадения на первой странице поиска");
+    api.artist_profile(id)?;
+    let path = format!("/users/soundcloud:users:{id}/tracks");
+    let page = api.page(&path, None)?;
+    if let Some(next) = page.next {
+        api.page(&path, Some(next))?;
+    }
+    assert!(api.profile().and_then(|u| u.id()) == Some(me));
+    Ok(())
 }

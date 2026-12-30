@@ -198,6 +198,36 @@ fn get(c: &Client, repo: &str, uri: &str, json: bool) -> Result<Response> {
 const SUFFIX: &str = "linux_x64.tar.gz";
 #[cfg(target_os = "windows")]
 const SUFFIX: &str = "x64-setup.exe";
+fn release_notes(raw: &str) -> String {
+    let clean = raw.replace('\0', "");
+    let mut lines = clean.trim().lines().peekable();
+    if lines.peek().is_some_and(|s| {
+        s.starts_with('#')
+            && s.trim_start_matches('#')
+                .trim_start()
+                .starts_with("CloudWave ")
+    }) {
+        lines.next();
+    }
+    lines
+        .map(|line| {
+            if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+                format!("• {item}")
+            } else {
+                let heading = line.trim_start_matches('#');
+                if heading.len() != line.len() && heading.starts_with(' ') {
+                    heading.trim_start().to_owned()
+                } else {
+                    line.to_owned()
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
+}
+
 fn validate(
     repo: &str,
     m: Manifest,
@@ -247,7 +277,7 @@ fn validate(
     };
     Ok(Some(Update {
         version,
-        notes: m.changelog.replace('\0', ""),
+        notes: release_notes(&m.changelog),
         uri,
         sha256: asset.sha256.to_lowercase(),
     }))
@@ -410,7 +440,11 @@ fn replace_binary(
 ) -> Result<()> {
     let backup = exe.with_file_name(".cloudwave-previous");
     let link = staged.0.with_extension("old");
-    fs::hard_link(exe, &link).map_err(|_| IO)?;
+    fs::hard_link(exe, &link).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "Файл запущенной версии перемещён или заменён. Перезапусти CloudWave и проверь обновления ещё раз.",
+        std::io::ErrorKind::PermissionDenied => "Нет прав для резервной копии в папке CloudWave. Установи приложение в домашнюю папку.",
+        _ => "Не удалось создать резервную копию CloudWave. Текущая версия сохранена.",
+    })?;
     let old = Staged(link);
     fs::rename(&old.0, &backup).map_err(|_| IO)?;
     fs::rename(&staged.0, exe).map_err(|_| IO)?;
@@ -418,7 +452,9 @@ fn replace_binary(
     if restart(exe).is_ok() {
         return Ok(());
     }
-    fs::rename(backup, exe).map_err(|_| IO)?;
+    fs::rename(backup, exe).map_err(|_| {
+        "Перезапуск и откат не удались. Предыдущая версия осталась в файле .cloudwave-previous рядом с приложением."
+    })?;
     Err("Перезапуск не удался, предыдущая версия восстановлена.")
 }
 #[cfg(target_os = "windows")]
@@ -644,7 +680,8 @@ pub fn settings(app: &Rc<App>, page: &gtk::Box) {
     let status = label("", "subtitle");
     let progress = gtk::ProgressBar::new();
     progress.set_show_text(true);
-    let notes = label("", "track-title");
+    let notes = label("", "body");
+    notes.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     notes.set_selectable(true);
     notes.set_max_width_chars(52);
     page.append(&status);
@@ -731,6 +768,12 @@ mod tests {
         for file in files {
             fs::write(dir.join(file), file).unwrap();
         }
+        let (stale, handle) = Staged::create(&dir, "new").unwrap();
+        drop(handle);
+        let path = stale.0.clone();
+        let cause = replace_binary(stale, &exe, |_| panic!("missing executable")).unwrap_err();
+        assert!(cause.contains("Перезапусти"));
+        assert!(!path.exists());
         fs::write(&exe, b"old version").unwrap();
         let restart = |path: &std::path::Path| Command::new(path).status().map(|_| ());
         let (bad, handle) = Staged::create(&dir, "new").unwrap();
@@ -767,6 +810,19 @@ mod tests {
             drop(staged);
             assert!(!path.exists());
         }
+    }
+
+    #[test]
+    fn plain_release_notes() {
+        assert_eq!(
+            release_notes("## CloudWave 0.6.3 RC4\r\n\r\n- One\n* Two"),
+            "• One\n• Two"
+        );
+        assert_eq!(release_notes("#123"), "#123");
+        assert_eq!(
+            release_notes("### Исправления\nТекст\0"),
+            "Исправления\nТекст"
+        );
     }
 
     #[test]

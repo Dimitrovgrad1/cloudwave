@@ -134,6 +134,12 @@ pub struct Track {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct User {
+    #[serde(rename = "id", default, deserialize_with = "timestamp", skip_serializing_if = "Option::is_none")]
+    legacy_id: Option<u64>,
+    pub city: Option<String>,
+    pub country: Option<String>,
+    pub track_count: Option<u64>,
+    pub followings_count: Option<u64>,
     pub urn: Option<String>,
     pub followers_count: Option<u64>,
     pub permalink_url: Option<String>,
@@ -163,6 +169,7 @@ pub struct Comments {
 #[derive(Deserialize)]
 pub struct Playlist {
     pub title: String,
+    pub track_count: Option<usize>,
     #[serde(deserialize_with = "playlist_tracks")]
     pub tracks: Vec<Track>,
 }
@@ -178,11 +185,10 @@ fn playlist_tracks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Track>,
 
 impl User {
     pub fn id(&self) -> Option<u64> {
-        self.urn
-            .as_deref()?
-            .strip_prefix("soundcloud:users:")?
-            .parse()
-            .ok()
+        match self.urn.as_deref() {
+            Some(urn) => urn.strip_prefix("soundcloud:users:")?.parse().ok(),
+            None => self.legacy_id,
+        }
     }
 }
 
@@ -511,12 +517,7 @@ impl Session {
         let status = response.as_ref().ok().map(|r| r.status().as_u16());
         self.profile_retry = response.as_ref().ok()
             .filter(|r| r.status() == StatusCode::TOO_MANY_REQUESTS)
-            .map(|r| {
-                let seconds = r.headers().get(reqwest::header::RETRY_AFTER)
-                    .and_then(|h| h.to_str().ok()?.parse::<u64>().ok())
-                    .unwrap_or(60).clamp(1, 86400);
-                Instant::now() + Duration::from_secs(seconds)
-            });
+            .map(|r| Instant::now() + Duration::from_secs(crate::network::retry_seconds(r)));
         let result = response
             .map_err(|e| format!("Ошибка загрузки профиля /me · {e}"))
             .and_then(decode_profile);
@@ -667,6 +668,7 @@ impl Session {
         let tracks: Tracks = decode(self.get(&related)?)?;
         Ok(Playlist {
             title: "Похожие треки".into(),
+            track_count: Some(tracks.collection.len()),
             tracks: tracks.collection,
         })
     }

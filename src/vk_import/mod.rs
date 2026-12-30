@@ -1,5 +1,7 @@
 use super::*;
+mod reconcile;
 mod transfer;
+pub(super) use transfer::Destination;
 pub(super) mod spotify;
 
 pub(super) mod matching;

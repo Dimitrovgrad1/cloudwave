@@ -764,8 +764,9 @@ impl App {
             .collect();
         let mut weights = HashMap::<String, u64>::new();
         let mut groups = Vec::<Mix>::new();
-        let mut indices = HashMap::<String,usize>::new();
+        let mut indices = HashMap::<String, usize>::new();
         let mut seen = HashSet::new();
+        let mut ranked = Vec::new();
         for (section, t) in tracks {
             let Some(song) = t.song() else { continue };
             known.insert(song.url.clone());
@@ -782,7 +783,14 @@ impl App {
             // Score every distinct source, independently of the three station requests.
             let repeats = plays.get(song.url.as_str()).copied().unwrap_or(0).min(10);
             let base = if section == account::LIKES { 8 } else { 2 };
-            *weights.entry(key.clone()).or_default() += base + u64::from(repeats);
+            let score = base + u64::from(repeats);
+            *weights.entry(key.clone()).or_default() += score;
+            ranked.push((score, key, song, t));
+        }
+        // Keep source order for ties. A frequently played track can lead even
+        // when it falls outside the first three likes from this artist.
+        ranked.sort_by_key(|(score, ..)| std::cmp::Reverse(*score));
+        for (_, key, song, t) in ranked {
             if let Some(&index) = indices.get(&key) {
                 let m = &mut groups[index];
                 if m.seeds.len() < 3 {
@@ -1744,6 +1752,8 @@ mod tests {
             let mut first = track(1);
             first.artwork_url = Some("https://i1.sndcdn.com/demo.jpg".into());
             let list = soundcloud::cloud::Collection {
+                playlist_type: None,
+                is_album: None,
                 title: "Test mix".into(),
                 urn: Some(urn.into()),
                 tracks: vec![first.clone()],
@@ -1792,6 +1802,12 @@ mod tests {
             let ranked = app.more_like_yours();
             assert_eq!(ranked[0].title, "Artist 2 Mix");
             assert_eq!(ranked[0].seeds.len(), 3);
+            let favorite = track(23).song().unwrap();
+            app.history.borrow_mut().record(&favorite);
+            let personalized = app.more_like_yours();
+            assert_eq!(personalized[0].seeds[0], favorite.url);
+            assert_eq!(personalized[0].sources[0].title, favorite.title);
+            assert_eq!(personalized[0].seeds.len(), 3);
             let disliked = track(2).song().unwrap();
             app.less(&disliked);
             assert_eq!(app.more_like_yours()[0].title, "Artist 1 Mix");

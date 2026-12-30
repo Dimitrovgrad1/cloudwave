@@ -1,3 +1,4 @@
+mod artists;
 use super::*;
 use account::*;
 use soundcloud::{
@@ -115,18 +116,17 @@ impl App {
         button.add_css_class("person");
         button.add_css_class("bare");
         let line = row(10);
-        let avatar = self.artwork(user.avatar_url.as_deref().and_then(cdn_url), 40);
+        let avatar = self.artist_avatar(user, 64);
         avatar.add_css_class("portrait");
         line.append(&avatar);
         let info = column(2);
         info.set_hexpand(true);
         info.set_valign(gtk::Align::Center);
         let name = single_line(&user.username, "track-title");
-        name.set_max_width_chars(18);
+        name.add_css_class("artist-result-name");
         info.append(&name);
-        if let Some(count) = user.followers_count {
-            info.append(&single_line(&format!("Подписчики · {count}"), "subtitle"));
-        }
+        info.append(&single_line(&artists::summary(user), "subtitle"));
+        info.append(&single_line(&artists::numbers(user), "subtitle"));
         line.append(&info);
         line.append(&gtk::Image::from_icon_name("go-next-symbolic"));
         button.set_child(Some(&line));
@@ -141,30 +141,7 @@ impl App {
             move |_| app.artist(user.clone())
         ));
     }
-    pub fn artist(self: &Rc<Self>, user: User) {
-        self.detail_page(&user.username);
-        let top = row(18);
-        let portrait = self.artwork(user.avatar_url.as_deref().and_then(cdn_url), 106);
-        portrait.add_css_class("portrait");
-        top.append(&portrait);
-        let copy = column(5);
-        copy.set_valign(gtk::Align::Center);
-        copy.set_hexpand(true);
-        copy.append(&label("ИСПОЛНИТЕЛЬ", "eyebrow"));
-        copy.append(&single_line(&user.username, "heading"));
-        if let Some(n) = user.followers_count {
-            copy.append(&label(&format!("Подписчики · {n}"), "subtitle"));
-        }
-        top.append(&copy);
-        self.details.append(&top);
-        if let Some(url) = user.permalink_url.as_deref().and_then(artist_url) {
-            top.append(&self.external(&url));
-        }
-        let Some(id) = user.id() else {
-            self.details
-                .append(&label("Идентификатор исполнителя недоступен.", "subtitle"));
-            return;
-        };
+    fn follow_button(self: &Rc<Self>, copy: &gtk::Box, id: u64) {
         if self.signed_in() && self.account.borrow().user.as_ref().and_then(User::id) != Some(id) {
             let following = self
                 .account
@@ -177,6 +154,7 @@ impl App {
             } else {
                 "Подписаться"
             });
+            b.add_css_class("artist-follow");
             copy.append(&b);
             let state = Rc::new(Cell::new(following));
             b.connect_clicked(glib::clone!(
@@ -185,13 +163,21 @@ impl App {
                 #[weak]
                 copy,
                 move |b| {
+                    b.set_sensitive(false);
+                    b.set_tooltip_text(None);
                     let yes = !state.get();
                     let state_ref = b.clone();
                     let state = state.clone();
                     app.request(
                         &copy,
-                        move |api| api.follow(id, yes),
-                        move |app, _, _| {
+                        move |api| Ok(api.follow(id, yes)),
+                        move |app, _, result| {
+                            state_ref.set_sensitive(true);
+                            if let Err(message) = result {
+                                state_ref.set_tooltip_text(Some(&message));
+                                state_ref.set_label("Повторить");
+                                return;
+                            }
                             state.set(yes);
                             state_ref.set_label(if yes {
                                 "Отписаться"
@@ -203,47 +189,6 @@ impl App {
                     );
                 }
             ));
-        }
-        let nav = row(8);
-        self.details.append(&nav);
-        let section = column(6);
-        self.details.append(&section);
-        for (i, (title, suffix)) in [
-            ("Треки", "tracks"),
-            ("Плейлисты", "playlists"),
-            ("Репосты", "reposts/tracks"),
-            ("Лайки", "likes/tracks"),
-            ("Похожие", "related"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let button = gtk::Button::with_label(title);
-            let path = format!("/users/soundcloud:users:{id}/{suffix}");
-            button.connect_clicked(glib::clone!(
-                #[weak(rename_to=app)]
-                self,
-                #[weak]
-                section,
-                #[weak]
-                nav,
-                move |b| {
-                    clear(&section);
-                    let list = column(6);
-                    section.append(&list);
-                    let mut child = nav.first_child();
-                    while let Some(c) = child {
-                        c.remove_css_class("accent");
-                        child = c.next_sibling();
-                    }
-                    b.add_css_class("accent");
-                    app.section_page(&list, path.clone(), None);
-                }
-            ));
-            nav.append(&button);
-            if i == 0 {
-                button.emit_clicked();
-            }
         }
     }
     fn collection_row(self: &Rc<Self>, list: &Collection) -> gtk::Button {
@@ -310,34 +255,6 @@ impl App {
                 body.append(&label("В этом списке нет доступных треков.", "subtitle"));
             }
         }
-    }
-    pub fn search_more(self: &Rc<Self>, lists: bool) {
-        if self.guest.get() {
-            self.edit_settings();
-            return;
-        }
-        let query = self.query.text().trim().to_string();
-        if query.is_empty() {
-            self.query.grab_focus();
-            return;
-        }
-        if self.busy.get() {
-            return;
-        }
-        self.stack.set_visible_child_name("search");
-        self.reset_results();
-        self.search_status.set_label(if lists {
-            "Плейлисты"
-        } else {
-            "Исполнители"
-        });
-        let body = column(6);
-        self.results.append(&body);
-        self.request(
-            &body,
-            move |api| api.find_people(&query, lists),
-            |app, body, page| app.render_page(body, &page),
-        );
     }
     pub fn like_action(self: &Rc<Self>, track: &Track) -> Option<gtk::Button> {
         let urn = track.urn.clone()?;

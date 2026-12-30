@@ -179,15 +179,21 @@ impl App {
                             {
                                 return;
                             }
-                            let mut hits = combine(&text, app.known_tracks(), vec![]);
+                            if app.search_modes[2].is_active() { return; }
+                            let artists = app.artist_hints(&text);
+                            let people_only = text.starts_with('@') || app.search_modes[1].is_active();
+                            let mut hits = if people_only { Vec::new() } else { combine(&text, app.known_tracks(), vec![]) };
                             hits.truncate(10);
-                            if hits.is_empty() {
+                            if hits.is_empty() && artists.is_empty() {
                                 return;
                             }
                             app.stack.set_visible_child_name("search");
                             app.reset_results();
                             app.search_status
                                 .set_label("В медиатеке · Enter для поиска по всему SoundCloud");
+                            for artist in artists.iter().take(if people_only { 6 } else { 2 }) {
+                                app.results.append(&app.person(artist));
+                            }
                             app.tracks(&app.results, &hits, true, false);
                         }
                     ),

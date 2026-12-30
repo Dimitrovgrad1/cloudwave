@@ -120,6 +120,7 @@ struct App {
     settings: gtk::Button,
     source: gtk::Label,
     search_status: gtk::Label,
+    search_modes: [gtk::ToggleButton; 3],
     landing: gtk::Box,
     filters: gtk::Box,
     results: gtk::Box,
@@ -668,12 +669,14 @@ fn build_window(application: &gtk::Application, connect: bool) -> Rc<App> {
     feed.append(&credit);
     search_page.append(&feed);
     let modes = row(8);
-    let tracks = gtk::Button::with_label("Треки");
-    let artists = gtk::Button::with_label("Исполнители");
-    let lists = gtk::Button::with_label("Плейлисты");
-    modes.append(&tracks);
-    modes.append(&artists);
-    modes.append(&lists);
+    modes.add_css_class("artist-tabs");
+    let search_modes = ["Треки", "Исполнители", "Плейлисты"].map(gtk::ToggleButton::with_label);
+    for button in &search_modes {
+        modes.append(button);
+    }
+    search_modes[1].set_group(Some(&search_modes[0]));
+    search_modes[2].set_group(Some(&search_modes[0]));
+    search_modes[0].set_active(true);
     search_page.append(&modes);
     let search_status = label("Найди трек или выбери жанр", "results-heading");
     search_page.append(&search_status);
@@ -761,6 +764,7 @@ fn build_window(application: &gtk::Application, connect: bool) -> Rc<App> {
         settings,
         source,
         search_status,
+        search_modes,
         landing,
         filters,
         results,
@@ -804,21 +808,15 @@ fn build_window(application: &gtk::Application, connect: bool) -> Rc<App> {
         app,
         move |_| app.pick_local()
     ));
-    tracks.connect_clicked(glib::clone!(
-        #[weak]
-        app,
-        move |_| app.submit()
-    ));
-    artists.connect_clicked(glib::clone!(
-        #[weak]
-        app,
-        move |_| app.search_more(false)
-    ));
-    lists.connect_clicked(glib::clone!(
-        #[weak]
-        app,
-        move |_| app.search_more(true)
-    ));
+    for (index, button) in app.search_modes.iter().enumerate() {
+        button.connect_clicked(glib::clone!(#[weak] app, move |_| {
+            match index {
+                0 => app.search(None, false),
+                _ => app.search_more(index == 2),
+            }
+        }));
+    }
+    app.search_modes[0].bind_property("active", &quick, "visible").sync_create().build();
     webframe::links(
         &header,
         &app,
@@ -999,6 +997,7 @@ fn build_window(application: &gtk::Application, connect: bool) -> Rc<App> {
 impl App {
     fn set_busy(&self, busy: bool) {
         self.busy.set(busy);
+        for button in &self.search_modes { button.set_sensitive(!busy); }
         self.find.set_sensitive(!busy);
         self.settings.set_sensitive(!busy);
     }
@@ -1067,6 +1066,17 @@ impl App {
     }
 
     fn submit(self: &Rc<Self>) {
+        let text = self.query.text();
+        let query = text.trim();
+        if query.starts_with('@') {
+            self.search_modes[1].set_active(true);
+        }
+        if !query.contains("://") && !query.starts_with("soundcloud.com/") {
+            if self.search_modes[1].is_active() || self.search_modes[2].is_active() {
+                self.search_more(self.search_modes[2].is_active());
+                return;
+            }
+        }
         self.search(None, false);
     }
     fn search(self: &Rc<Self>, mix: Option<&'static str>, autoplay: bool) {
@@ -1085,6 +1095,7 @@ impl App {
         if self.pin_mix(query) {
             return;
         }
+        self.search_modes[0].set_active(true);
         let local = if mix.is_none() && !query.contains("://") {
             self.local_matches(query)
         } else {
@@ -1125,7 +1136,7 @@ impl App {
             return;
         }
         if self.api_enabled.get()
-            && let Some(url) = browse::artist_url(query)
+            && let Some(url) = browse::artist_url(query).or_else(|| browse::artist_url(&format!("https://{query}")))
         {
             let body = column(6);
             self.results.append(&body);
@@ -1202,6 +1213,7 @@ impl App {
                 Ok(Ok(tracks)) => {
                     let tracks = finder::combine(&query, local, tracks);
                     let count = if mix.is_none() && !autoplay {
+                        app.artist_suggestion(&query, &tracks);
                         app.filtered(tracks)
                     } else {
                         app.tracks(&app.results, &tracks, true, autoplay)
@@ -1713,7 +1725,7 @@ mod tests {
         });
     }
 
-    fn save_preview(window: &impl IsA<gtk::Window>, variable: &str) {
+    pub(crate) fn save_preview(window: &impl IsA<gtk::Window>, variable: &str) {
         let window: &gtk::Window = window.as_ref();
         if let Some(path) = std::env::var_os(variable) {
             let paintable = gtk::WidgetPaintable::new(Some(window));

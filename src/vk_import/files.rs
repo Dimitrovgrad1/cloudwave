@@ -15,6 +15,8 @@ pub(super) fn rows(v: &Value) -> Option<&Vec<Value>> {
         })
         .or_else(|| v.get("response")?.get("items")?.as_array())
         .or_else(|| v.pointer("/result/tracks")?.as_array())
+        .or_else(|| v.pointer("/playlist/tracks")?.as_array())
+        .or_else(|| v.pointer("/response/audios/items")?.as_array())
 }
 
 pub(in crate::import) fn archive(text: &str) -> Vec<(String, String)> {
@@ -53,17 +55,38 @@ fn number(v: &Value) -> Option<u64> {
 }
 
 fn entry(v: &Value) -> Option<Entry> {
-    let v = v.get("track").or_else(|| v.get("item")).or_else(|| v.get("audio")).unwrap_or(v);
+    let v = ["track", "item", "audio"]
+        .iter()
+        .filter_map(|key| v.get(*key))
+        .find(|item| item.is_object() || item.is_string())
+        .unwrap_or(v);
     if let Some(q) = v.as_str() {
         return (!q.contains("://")).then(|| Entry::new(q));
     }
-    let title = string(v, &["title", "name", "trackName", "track_name"])?;
-    let artist = string(v, &["artist", "artistName", "artist_name"])
-        .or_else(|| v["artists"][0]["name"].as_str())
-        .or_else(|| v["artists"][0].as_str())
-        .or_else(|| v["user"]["username"].as_str())
-        .or_else(|| v["artist"]["name"].as_str())
-        .unwrap_or_default();
+    let title = string(
+        v,
+        &[
+            "title",
+            "name",
+            "trackName",
+            "track_name",
+            "master_metadata_track_name",
+        ],
+    )?;
+    let artist = string(
+        v,
+        &[
+            "artist",
+            "artistName",
+            "artist_name",
+            "master_metadata_album_artist_name",
+        ],
+    )
+    .or_else(|| v["artists"][0]["name"].as_str())
+    .or_else(|| v["artists"][0].as_str())
+    .or_else(|| v["user"]["username"].as_str())
+    .or_else(|| v["artist"]["name"].as_str())
+    .unwrap_or_default();
     let mut entry = Entry::from_parts(artist, title);
     entry.genre = string(v, &["genre", "genreName"])
         .or_else(|| v["genres"][0].as_str())
@@ -131,4 +154,20 @@ fn nested_playlist_exports_keep_metadata_and_order() {
     );
     assert_eq!(soundcloud[0].seconds, Some(42));
     assert!(soundcloud[0].link.is_none());
+}
+
+#[test]
+fn nested_exports_and_spotify_listening_history() {
+    let history = parse(
+        r#"[{"master_metadata_track_name":"One","master_metadata_album_artist_name":"Band","ms_played":7000}]"#,
+    );
+    assert_eq!(history[0].artist, "Band");
+    assert_eq!(history[0].seconds, None);
+    let vk = parse(
+        r#"{"response":{"audios":{"items":[{"artist":"Band","title":"Two","duration":120}]}}}"#,
+    );
+    assert_eq!(vk[0].seconds, Some(120));
+    let playlist =
+        parse(r#"{"playlist":{"tracks":[{"track":null,"title":"Three","artist":"Band"}]}}"#);
+    assert_eq!(playlist[0].title, "Three");
 }

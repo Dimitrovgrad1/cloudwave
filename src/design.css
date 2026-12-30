@@ -37,3 +37,39 @@
 .cloudwave.palette:not(.soundcloud) .track:hover {background:alpha(var(--cw-accent),0.12);}
 .cloudwave.palette:not(.soundcloud) .profile-banner label {color:white;}
 .cloudwave.palette:not(.soundcloud) .profile-banner button label {color:inherit;}
+
+/* Profiles and the shared search navigation use the current theme's foreground. */
+.cloudwave .artist-hero { padding: 24px 28px; }
+.cloudwave .cover.artist-avatar { border-radius: 50%; background: var(--cw-surface); }
+.cloudwave .artist-hero .artist-name,
+.cloudwave .artist-hero .artist-handle {
+    background: rgba(0,0,0,.78);
+    color: white;
+    padding: 4px 9px;
+}
+.cloudwave .artist-hero .artist-name { font-size: 30px; font-weight: 700; }
+.cloudwave .artist-hero .artist-handle { font-size: 15px; }
+.cloudwave .artist-tabs { border-bottom: 1px solid alpha(currentColor,.16); }
+.cloudwave.palette .artist-tabs button {
+    background: transparent;
+    color: inherit;
+    border: 0;
+    border-radius: 0;
+    padding: 9px 10px;
+    box-shadow: none;
+    opacity: .68;
+}
+.cloudwave.palette .artist-tabs button:checked, .cloudwave.palette .artist-tabs button:hover {
+    color: inherit;
+    background: transparent;
+    opacity: 1;
+    box-shadow: inset 0 -2px currentColor;
+}
+.cloudwave.palette .artist-tabs button:checked { font-weight: 700; }
+.cloudwave.palette .artist-tabs button:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+.cloudwave .person:hover { background: alpha(currentColor,.06); }
+
+.cloudwave .person .artist-result-name { font-size: 17px; font-weight: 700; }
+.cloudwave .artist-hero .cover.artist-avatar { border-radius: 50%; }
+.cloudwave .artist-hero {background:linear-gradient(90deg,rgba(0,0,0,.28),transparent);}
+.cloudwave .artist-follow {padding: 6px 12px;}
