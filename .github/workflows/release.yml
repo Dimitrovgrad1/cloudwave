@@ -103,7 +103,7 @@ jobs:
           cargo check --locked
           cargo test --locked
           node auth/test.mjs
-          for test in mix_window offline_window long_playlist switching_cost edit_import stage3_queue queue_restart queue_and_wrapped_window discover_window embedded_window browser_player_switches_layout; do
+          for test in artist_window desktop_controls mix_window offline_window long_playlist switching_cost edit_import stage3_queue queue_restart queue_and_wrapped_window discover_window embedded_window browser_player_switches_layout; do
             dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" cargo test --locked "$test" -- --ignored
           done
       - name: Build Linux archive

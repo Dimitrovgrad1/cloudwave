@@ -143,20 +143,10 @@ impl App {
     }
     fn follow_button(self: &Rc<Self>, copy: &gtk::Box, id: u64) {
         if self.signed_in() && self.account.borrow().user.as_ref().and_then(User::id) != Some(id) {
-            let following = self
-                .account
-                .borrow()
-                .pages
-                .get(FOLLOWING)
-                .is_some_and(|p| p.users.iter().any(|u| u.id() == Some(id)));
-            let b = gtk::Button::with_label(if following {
-                "Отписаться"
-            } else {
-                "Подписаться"
-            });
+            let b = gtk::Button::new();
             b.add_css_class("artist-follow");
             copy.append(&b);
-            let state = Rc::new(Cell::new(following));
+            self.account.borrow_mut().bind_member(FOLLOWING, id.to_string(), &b, "Отписаться", "Подписаться");
             b.connect_clicked(glib::clone!(
                 #[weak(rename_to=app)]
                 self,
@@ -165,9 +155,9 @@ impl App {
                 move |b| {
                     b.set_sensitive(false);
                     b.set_tooltip_text(None);
-                    let yes = !state.get();
+                    let Some(old) = app.account.borrow().member(FOLLOWING, &id.to_string()) else { return };
+                    let yes = !old;
                     let state_ref = b.clone();
-                    let state = state.clone();
                     app.request(
                         &copy,
                         move |api| Ok(api.follow(id, yes)),
@@ -178,12 +168,7 @@ impl App {
                                 state_ref.set_label("Повторить");
                                 return;
                             }
-                            state.set(yes);
-                            state_ref.set_label(if yes {
-                                "Отписаться"
-                            } else {
-                                "Подписаться"
-                            });
+                            app.account.borrow_mut().mark(FOLLOWING, id.to_string(), yes);
                             app.refresh_cloud()
                         },
                     );
@@ -261,25 +246,15 @@ impl App {
         if !self.signed_in() {
             return None;
         }
-        let known = track.user_favorite == Some(true)
-            || self
-                .account
-                .borrow()
-                .pages
-                .get(LIKES)
-                .is_some_and(|p| p.tracks.iter().any(|t| t.urn.as_ref() == Some(&urn)));
-        let b = gtk::Button::with_label(if known {
-            "Убрать лайк"
-        } else {
-            "Лайк в SoundCloud"
-        });
-        let liked = Rc::new(Cell::new(known));
+        let b = gtk::Button::new();
+        self.account.borrow_mut().bind_member(LIKES, urn.clone(), &b, "Убрать лайк", "Лайк в SoundCloud");
         b.connect_clicked(glib::clone!(
             #[weak(rename_to=app)]
             self,
             move |b| {
-                let next = !liked.get();
-                let liked = liked.clone();
+                let Some(old) = app.account.borrow().member(LIKES, &urn) else { return };
+                let next = !old;
+                let key = urn.clone();
                 let urn = urn.clone();
                 let profile = app.account.borrow().user.as_ref().and_then(User::id);
                 let session = app.session.clone();
@@ -302,12 +277,7 @@ impl App {
                         return;
                     }
                     if matches!(result, Ok(Ok(()))) {
-                        liked.set(next);
-                        button.set_label(if next {
-                            "Убрать лайк"
-                        } else {
-                            "Лайк в SoundCloud"
-                        });
+                        app.account.borrow_mut().mark(LIKES, key, next);
                         app.refresh_cloud();
                     } else {
                         button.set_label("Повторить");

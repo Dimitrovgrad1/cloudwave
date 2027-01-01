@@ -1067,6 +1067,9 @@ impl Player {
         self.toggle.set_sensitive(false);
         self.active.replace(Some(m.clone()));
         let previous = self.source.replace(Some(w.source));
+        if fade > 0. && self.prefs.borrow().resume && let Some(previous_song) = self.song() {
+            crate::settings::save(crate::stats::resume(self, &previous_song), b"0");
+        }
         self.adopt(w.song, w.retry, fade == 0.);
         if fade == 0. {
             let _ = old.command("stop", &[]);
@@ -1117,7 +1120,7 @@ impl Player {
             return false;
         };
         if prefs.fade > 0 {
-            return left <= prefs.fade as f64 * prefs.rate() && self.transition(song, left);
+            return self.is_playing() && left <= prefs.fade as f64 * prefs.rate() && self.transition(song, left);
         }
         if prefs.gapless
             && let Some(w) = self.warm.borrow().iter().find(|w| w.song.url == song.url)
@@ -1247,6 +1250,13 @@ fn stage3_queue() {
             for s in &v[1..] {
                 assert!(p.warm.borrow().iter().any(|w| w.song.url == s.url));
             }
+            p.toggle_playback();
+            assert!(!p.is_playing());
+            p.seek_song(&v[0], 1.35);
+            glib::timeout_future(Duration::from_millis(350)).await;
+            assert_eq!(p.queue().unwrap().1, 0);
+            assert!(!p.is_playing());
+            p.toggle_playback();
             for _ in 0..25 {
                 glib::timeout_future(Duration::from_millis(70)).await;
                 if p.queue().unwrap().1 == 1 && p.is_playing() {

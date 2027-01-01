@@ -61,6 +61,8 @@ struct Entry {
     review: bool,
     #[serde(default)]
     manual: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_file: Option<String>,
     link: Option<String>,
     #[serde(default)]
     artist: String,
@@ -95,6 +97,7 @@ impl Entry {
             missed: false,
             review: false,
             manual: false,
+            original_file: None,
             link: None,
             artist: String::new(),
             art: None,
@@ -711,11 +714,16 @@ impl App {
                         }
                         match result {
                             Ok(Ok((list, total))) if !list.items.is_empty() => {
-                                if list.items.len() < total {
+                                if total == 0 || list.items.len() < total {
                                     let Some(window) = app.window.upgrade() else { return };
+                                    let detail = if total == 0 {
+                                        format!("На странице найдено треков — {}. Сервис мог показать только часть плейлиста. Для полного переноса можно импортировать файл.", list.items.len())
+                                    } else {
+                                        format!("SoundCloud вернул {} доступных треков из {total}. Остальные записи будут пропущены.", list.items.len())
+                                    };
                                     let confirm = gtk::AlertDialog::builder()
-                                        .message("Сохранить неполный плейлист?")
-                                        .detail(format!("SoundCloud вернул {} доступных треков из {total}. Остальные записи будут пропущены.", list.items.len()))
+                                        .message("Сохранить найденные треки?")
+                                        .detail(detail)
                                         .buttons(["Отмена", "Сохранить"])
                                         .cancel_button(0).default_button(0).build();
                                     add.set_sensitive(false);
@@ -1071,7 +1079,15 @@ impl App {
         let seconds = e.seconds;
         let genre = e.genre.clone();
         let transferred = std::mem::take(&mut e.transferred);
+        let original = e.original_file.take().or_else(|| {
+            e.link.as_deref().filter(|_| !e.manual).and_then(local_file).map(|u| u.to_string())
+        });
         *e = Entry::new(&e.query);
+        if song.is_some() {
+            e.original_file = original;
+        } else {
+            e.link = original;
+        }
         e.transferred = transferred;
         e.seconds = seconds;
         e.genre = genre;
@@ -1113,7 +1129,8 @@ impl App {
             .build();
         let search = gtk::Button::with_label("Найти");
         let reset = gtk::Button::with_label("Снять выбор");
-        reset.set_visible(original.link.is_some());
+        reset.set_visible(original.link.is_some() && (original.manual || original.urn.is_some()
+            || original.link.as_deref().and_then(local_file).is_none()));
         actions.append(&input);
         actions.append(&search);
         actions.append(&reset);
@@ -1486,6 +1503,19 @@ mod tests {
                 assert!(read().items[0].song().is_none());
                 assert_eq!(read().items[0].query, "North — Air");
                 assert!(read().items[0].transferred == [vk_import::Destination::Vk]);
+                let files = dir.join("files.json");
+                let local_list = || serde_json::from_slice::<List>(&std::fs::read(&files).unwrap()).unwrap();
+                let mut matched = local_list();
+                matched.items[0].urn = Some("soundcloud:tracks:1".into());
+                save(&files, &matched).unwrap();
+                app.open_list(files.clone(), matched);
+                wait().await;
+                button(app.details.upcast_ref(), "document-edit-symbolic").unwrap().emit_clicked();
+                wait().await;
+                button(dialog().upcast_ref(), "Снять выбор").unwrap().emit_clicked();
+                wait().await;
+                assert_eq!(local_list().items[0].song().unwrap().url.scheme(), "file");
+                assert!(local_list().items[0].urn.is_none());
                 let local = app.personal_mixes().remove(0);
                 assert!(local.is_local());
                 app.play_mix(local, false);

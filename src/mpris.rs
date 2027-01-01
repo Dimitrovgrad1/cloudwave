@@ -113,7 +113,9 @@ fn run(p: &Rc<Player>, method: &str, args: &Variant) -> bool {
                 if method == "Raise" {
                     win.present();
                 } else {
-                    win.close();
+                    p.save_queue();
+                    p.stop();
+                    win.destroy();
                 }
             }
         }
@@ -293,7 +295,7 @@ fn desktop_controls() {
         wav.extend(160000_u32.to_le_bytes());
         wav.resize(160044, 0);
         std::fs::write(&path, wav).unwrap();
-        let songs = Rc::new(
+        let songs: Rc<Vec<Song>> = Rc::new(
             ["First", "Second"]
                 .iter()
                 .map(|title| Song {
@@ -339,7 +341,7 @@ fn desktop_controls() {
                 get("PlaybackStatus").await.unwrap().child_get::<Variant>(0),
                 "Stopped".to_variant()
             );
-            app.player.start_queue((songs, 0));
+            app.player.start_queue((songs.clone(), 0));
             for _ in 0..30 {
                 if app.player.seek.value() > 0.1 {
                     break;
@@ -390,7 +392,17 @@ fn desktop_controls() {
             assert_eq!(app.player.song().unwrap().title, "First");
             call(PLAYER, "Stop", None).await.unwrap();
             assert!(app.player.song().is_none());
-            win.close();
+            app.player.start_queue((songs.clone(), 0));
+            pause().await;
+            pause().await;
+            assert!(app.player.is_playing());
+            crate::system::watch(&app, &win);
+            app.player.prefs.borrow_mut().tray = true;
+            app.player.tray_ready.set(true);
+            call(ROOT, "Quit", None).await.unwrap();
+            pause().await;
+            assert!(!app.player.is_playing());
+            assert!(application.windows().is_empty());
             drop(win);
             pause().await;
             pause().await;

@@ -15,7 +15,7 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
-fn resume(p: &Player, s: &Song) -> PathBuf {
+pub(crate) fn resume(p: &Player, s: &Song) -> PathBuf {
     p.profile
         .borrow()
         .join("positions")

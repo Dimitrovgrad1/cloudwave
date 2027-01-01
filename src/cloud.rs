@@ -149,7 +149,6 @@ impl Session {
                 path,
                 "/me/feed"
                     | "/me/feed/tracks"
-                    | "/me/followings"
                     | "/me/followers"
                     | "/me/followings/tracks"
             ) {

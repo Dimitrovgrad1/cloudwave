@@ -320,12 +320,11 @@ impl App {
                     return;
                 };
                 let Some(urn) = song.urn else { return };
-                let liked = app
-                    .account
-                    .borrow()
-                    .pages
-                    .get(account::LIKES)
-                    .is_some_and(|p| p.tracks.iter().any(|t| t.urn.as_ref() == Some(&urn)));
+                let Some(liked) = app.account.borrow().member(account::LIKES, &urn) else {
+                    app.player.status.set_label("Лайки ещё не загружены. Повтори позже или обнови профиль.");
+                    return;
+                };
+                let key = urn.clone();
                 let epoch = app.cloud_epoch.get();
                 let profile = app
                     .account
@@ -349,6 +348,7 @@ impl App {
                         return;
                     }
                     if matches!(ok, Ok(Some(()))) {
+                        app.account.borrow_mut().mark(account::LIKES, key, !liked);
                         app.refresh_cloud()
                     } else {
                         app.player.status.set_label("Лайк не сохранён")
@@ -464,26 +464,16 @@ impl App {
                 }
                 let Some(urn) = song.urn.clone() else { return };
                 let result = column(3);
-                let liked = app
-                    .account
-                    .borrow()
-                    .pages
-                    .get(account::LIKES)
-                    .is_some_and(|p| p.tracks.iter().any(|t| t.urn.as_ref() == Some(&urn)));
                 for (title, action) in [
-                    (
-                        if liked {
-                            "♥ Убрать лайк"
-                        } else {
-                            "♥ Лайк"
-                        },
-                        0,
-                    ),
+                    ("♥ Лайк", 0),
                     ("Репост", 1),
                     ("Отменить репост", 2),
                     ("В новый приватный плейлист", 3),
                 ] {
                     let b = gtk::Button::with_label(title);
+                    if action == 0 {
+                        app.account.borrow_mut().bind_member(account::LIKES, urn.clone(), &b, "♥ Убрать лайк", "♥ Лайк");
+                    }
                     body.append(&b);
                     b.connect_clicked(glib::clone!(
                         #[weak]
@@ -496,6 +486,10 @@ impl App {
                         urn,
                         move |_| {
                             let title = song.title.clone();
+                            let liked = app.account.borrow().member(account::LIKES, &urn);
+                            if action == 0 && liked.is_none() { return; }
+                            let liked = liked.unwrap_or(false);
+                            let key = urn.clone();
                             let urn = urn.clone();
                             clear(&result);
                             app.request(
@@ -505,7 +499,10 @@ impl App {
                                     1 | 2 => api.repost(&urn, action == 1),
                                     _ => api.create_private_playlist(&title, vec![urn]),
                                 },
-                                |app, pane, _| {
+                                move |app, pane, _| {
+                                    if action == 0 {
+                                        app.account.borrow_mut().mark(account::LIKES, key, !liked);
+                                    }
                                     pane.append(&label("Сохранено в SoundCloud", "subtitle"));
                                     app.refresh_cloud()
                                 },

@@ -313,6 +313,17 @@ fn windows(a: &Rc<App>, w: &gtk::ApplicationWindow) {
                     E::Previous => dispatch(&p, 1),
                     E::Next => dispatch(&p, 2),
                     E::Stop => p.stop(),
+                    E::SetPosition(MediaPosition(pos)) if p.seek.is_sensitive() => {
+                        if let Some(song) = p.song() {
+                            p.seek_song(&song, pos.as_secs_f64().min(p.seek.adjustment().upper()));
+                        }
+                    }
+                    E::SeekBy(dir, delta) if p.seek.is_sensitive() => {
+                        if let Some(song) = p.song() {
+                            let sign = if matches!(dir, souvlaki::SeekDirection::Forward) { 1. } else { -1. };
+                            p.seek_song(&song, (p.seek.value() + sign * delta.as_secs_f64()).clamp(0., p.seek.adjustment().upper()));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -322,12 +333,13 @@ fn windows(a: &Rc<App>, w: &gtk::ApplicationWindow) {
                     p.is_playing(),
                     p.seek.value() as u64,
                     p.prefs.borrow().streamer,
+                    p.seek.adjustment().upper().to_bits(),
                 );
                 if last != Some(state) {
                     let progress = Some(MediaPosition(Duration::from_secs(state.2)));
                     if let Some(s) = p.song().filter(|s| !state.3 || s.url.scheme() == "https") {
-                        if last.is_none_or(|v: (u64, bool, u64, bool)| {
-                            v.0 != state.0 || v.3 != state.3
+                        if last.is_none_or(|v: (u64, bool, u64, bool, u64)| {
+                            v.0 != state.0 || v.3 != state.3 || v.4 != state.4
                         }) {
                             let _ = c.set_metadata(MediaMetadata {
                                 title: Some(&s.title),

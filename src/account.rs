@@ -1,7 +1,7 @@
 mod login_browser;
 use super::*;
 use soundcloud::{User, cloud::Page};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
 pub const LIKES: &str = "/me/likes/tracks";
@@ -29,6 +29,61 @@ pub struct Account {
     pub user: Option<User>,
     pub pages: HashMap<String, Page>,
     pub notice: String,
+    memberships: HashMap<&'static str, Membership>,
+}
+
+#[derive(Default)]
+struct Membership {
+    ids: HashSet<String>,
+    complete: bool,
+    failed: bool,
+    buttons: Vec<(String, glib::WeakRef<gtk::Button>, &'static str, &'static str)>,
+}
+
+impl Membership {
+    fn append(&mut self, page: &Page) {
+        self.ids.extend(page.tracks.iter().filter_map(|t| t.urn.clone()));
+        self.ids.extend(page.users.iter().filter_map(User::id).map(|id| id.to_string()));
+        self.failed = false;
+        self.complete = page.next.is_none();
+        self.render();
+    }
+
+    fn render(&mut self) {
+        self.buttons.retain(|(key, weak, yes, no)| {
+            let Some(b) = weak.upgrade() else { return false };
+            let found = self.ids.contains(key);
+            b.set_label(if found { yes } else if self.complete { no } else if self.failed { "Нет данных" } else { "Проверка…" });
+            b.set_tooltip_text((!found && self.failed).then_some("Обнови профиль для повторной проверки"));
+            b.set_sensitive(found || self.complete);
+            true
+        });
+    }
+}
+
+impl Account {
+    pub fn member(&self, path: &str, key: &str) -> Option<bool> {
+        let index = self.memberships.get(path)?;
+        if index.ids.contains(key) { Some(true) } else { index.complete.then_some(false) }
+    }
+    pub fn mark(&mut self, path: &'static str, key: String, active: bool) {
+        let index = self.memberships.entry(path).or_default();
+        if active { index.ids.insert(key); } else { index.ids.remove(&key); }
+        index.render();
+    }
+    pub fn bind_member(&mut self, path: &'static str, key: String, b: &gtk::Button, yes: &'static str, no: &'static str) {
+        let index = self.memberships.entry(path).or_default();
+        index.buttons.push((key, b.downgrade(), yes, no));
+        index.render();
+    }
+    pub fn invalidate_memberships(&mut self) {
+        for index in self.memberships.values_mut() {
+            index.complete = false;
+            index.failed = false;
+            index.ids.clear();
+            index.render();
+        }
+    }
 }
 impl App {
     pub fn profile_changed(self: &Rc<Self>, user: Option<User>) {
@@ -98,6 +153,7 @@ impl App {
         self.account.borrow_mut().notice = "Обновляем SoundCloud…".into();
         glib::spawn_future_local(async move {
             let mut failures = Vec::new();
+            let mut pending = std::collections::VecDeque::new();
             for path in [
                 LIKES,
                 RECENT,
@@ -125,7 +181,18 @@ impl App {
                 }
                 match result {
                     Ok(Ok(page)) => {
-                        app.account.borrow_mut().pages.insert(path.into(), page);
+                        let mut account = app.account.borrow_mut();
+                        if matches!(path, LIKES | FOLLOWING) {
+                            let index = account.memberships.entry(path).or_default();
+                            if !index.complete {
+                                index.ids.clear();
+                                index.append(&page);
+                                if let Some(url) = page.next.clone() {
+                                    pending.push_back((path, url));
+                                }
+                            }
+                        }
+                        account.pages.insert(path.into(), page);
                     }
                     Ok(Err(e)) => failures.push(e),
                     Err(_) => failures.push("Сбой фоновой загрузки раздела.".into()),
@@ -147,6 +214,32 @@ impl App {
                 app.library_tabs(&app.cloud_menu, LIKES);
             }
             home::populate(&app);
+            // Keep only identifiers beyond the first page. Release the session
+            // lock between requests and cancel on account changes.
+            let mut seen = HashSet::new();
+            while let Some((path, cursor)) = pending.pop_front() {
+                if !seen.insert(cursor.clone()) { continue; }
+                glib::timeout_future(std::time::Duration::from_millis(150)).await;
+                if app.cloud_epoch.get() != epoch { return; }
+                let session = app.session.clone();
+                let page = gio::spawn_blocking(move || {
+                    session.lock().ok()?.as_mut()?.page(path, Some(cursor)).ok()
+                }).await;
+                if app.cloud_epoch.get() != epoch { return; }
+                let Ok(Some(page)) = page else { continue };
+                app.account.borrow_mut().memberships.entry(path).or_default().append(&page);
+                if let Some(url) = page.next { pending.push_back((path, url)); }
+            }
+            if app.cloud_epoch.get() == epoch {
+                let mut account = app.account.borrow_mut();
+                for path in [LIKES, FOLLOWING] {
+                    let index = account.memberships.entry(path).or_default();
+                    if !index.complete {
+                        index.failed = true;
+                        index.render();
+                    }
+                }
+            }
         });
     }
     pub fn account_controls(self: &Rc<Self>, content: &gtk::Box, dialog: &gtk::Window) {
@@ -428,4 +521,20 @@ impl App {
         }
         action.connect_clicked(move |button| start(button, false));
     }
+}
+
+#[test]
+fn membership_waits_for_last_page() {
+    let mut account = Account::default();
+    let index = account.memberships.entry(FOLLOWING).or_default();
+    let user = |id| serde_json::from_value(serde_json::json!({"username":"test","id":id})).unwrap();
+    index.append(&Page { users: (1..=30).map(user).collect(), next: Url::parse("https://api.soundcloud.com/me/followings?cursor=x").ok(), ..Default::default() });
+    assert_eq!(account.member(FOLLOWING, "31"), None);
+    account.memberships.get_mut(FOLLOWING).unwrap().append(&Page { users: vec![user(31)], ..Default::default() });
+    assert_eq!(account.member(FOLLOWING, "31"), Some(true));
+    assert_eq!(account.member(FOLLOWING, "32"), Some(false));
+    account.mark(FOLLOWING, "31".into(), false);
+    assert_eq!(account.member(FOLLOWING, "31"), Some(false));
+    account.invalidate_memberships();
+    assert_eq!(account.member(FOLLOWING, "31"), None);
 }

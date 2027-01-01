@@ -518,7 +518,7 @@ fn check(app: &Rc<App>, manual: bool) {
                     .as_ref()
                     .is_none_or(|old| old.version != update.version);
                 state.candidate.replace(Some(update));
-                if mode == Mode::Auto && !app.player.playback_pending() {
+                if mode == Mode::Auto && !defer_update(&app) {
                     start(&app, false);
                     return;
                 }
@@ -535,6 +535,11 @@ fn check(app: &Rc<App>, manual: bool) {
         };
         state.status.replace(result);
     });
+}
+
+fn defer_update(app: &App) -> bool {
+    app.player.playback_pending()
+        || app.window.upgrade().is_some_and(|w| w.has_css_class("site-open"))
 }
 
 fn start(app: &Rc<App>, confirmed: bool) {
@@ -574,10 +579,10 @@ fn start(app: &Rc<App>, confirmed: bool) {
             return;
         }
         drop(prefs);
-        if !confirmed && app.player.playback_pending() && ready.is_ok() {
+        if !confirmed && defer_update(&app) && ready.is_ok() {
             state
                 .status
-                .replace("Играет музыка. Обновление отложено до следующей проверки.".into());
+                .replace("Обновление отложено до следующей проверки. Закрой встроенный сайт и останови воспроизведение для автоматической установки.".into());
             return;
         }
         if ready.is_ok() && !app.player.save_queue() {

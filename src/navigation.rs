@@ -251,6 +251,7 @@ impl App {
                         app.settings.set_child(Some(&app.artwork(Some(url), 40)))
                     }
                     app.account.borrow_mut().user = Some(user);
+                    app.account.borrow_mut().invalidate_memberships();
                     app.my_profile();
                     app.refresh_cloud()
                 });

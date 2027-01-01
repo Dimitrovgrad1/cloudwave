@@ -429,27 +429,30 @@ impl App {
             let id = a.player.generation_id();
             glib::spawn_future_local(async move {
                 let list = gio::spawn_blocking(move || {
-                    let local = read_playlist(&dir, &url);
-                    if !local.is_empty() {
-                        return local;
-                    }
                     if let Some(CatalogItem::Playlist(l)) = session
                         .lock()
                         .ok()
                         .and_then(|mut s| s.as_mut()?.resolve(&url).ok())
                     {
-                        return l.tracks.iter().filter_map(Track::song).collect();
+                        let songs: Vec<_> = l.tracks.iter().filter_map(Track::song).collect();
+                        if !songs.is_empty() {
+                            return (songs, false);
+                        }
                     }
-                    Vec::new()
+                    (read_playlist(&dir, &url), true)
                 })
                 .await;
                 if a.cloud_epoch.get() != epoch || a.player.generation_id() != id {
                     return;
                 }
-                if let Ok(v) = list
+                if let Ok((v, cached)) = list
                     && !v.is_empty()
                 {
+                    let count = v.len();
                     a.player.start_queue((Rc::new(v), 0));
+                    if cached {
+                        a.player.status.set_label(&format!("Из кэша · доступно треков — {count}"));
+                    }
                     return;
                 }
                 a.player.status.set_label("Плейлист недоступен")
